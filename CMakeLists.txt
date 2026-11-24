@@ -29,12 +29,16 @@ add_library(AmnesiaTddFpsFix MODULE
     src/bootstrap.cpp
     src/camera_interpolation.cpp
     src/camera_runtime.cpp
+    src/census.cpp
     src/config.cpp
     src/dllmain.cpp
     src/enemy_pose_runtime.cpp
     src/frame_cadence.cpp
+    src/frame_capture.cpp
+    src/frame_trace.cpp
     src/hands_interpolation.cpp
     src/hands_runtime.cpp
+    src/iat_hook.cpp
     src/image_trail_timing.cpp
     src/logger.cpp
     src/motion_trace.cpp
@@ -43,6 +47,10 @@ add_library(AmnesiaTddFpsFix MODULE
     src/presentation_clock.cpp
     src/pose_interpolation.cpp
     src/pose_runtime.cpp
+    src/render_thread.cpp
+    src/rtti.cpp
+    src/session.cpp
+    src/session_recording.cpp
     src/target_mapping.cpp
     src/telemetry.cpp
     src/world_runtime.cpp
@@ -378,6 +386,23 @@ if(BUILD_TESTING)
         MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
     )
     add_test(NAME image_trail_timing COMMAND image_trail_timing_tests)
+
+    add_executable(session_recording_tests
+        tests/session_recording_tests.cpp
+        src/session_recording.cpp
+    )
+    target_include_directories(session_recording_tests PRIVATE src)
+    target_compile_features(session_recording_tests PRIVATE cxx_std_20)
+    target_compile_options(session_recording_tests PRIVATE
+        /W4
+        /WX
+        /permissive-
+        /utf-8
+    )
+    set_property(TARGET session_recording_tests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
+    add_test(NAME session_recording COMMAND session_recording_tests)
 
     add_executable(asi_bootstrap_host tests/asi_bootstrap_host.cpp)
     target_compile_features(asi_bootstrap_host PRIVATE cxx_std_20)

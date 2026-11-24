@@ -43,4 +43,16 @@ struct Mapping {
                                       Mapping& mapping,
                                       std::wstring& error);
 
+// Targets used only by test sessions. Resolved separately: a mismatch turns
+// sessions off and leaves the fix itself alone.
+struct SessionMapping {
+    void* mainMenuExitMenu = nullptr;      // cLuxMainMenu::ExitMenu(eLuxMainMenuExit)
+    void* saveHandlerLoadGame = nullptr;   // cLuxSaveHandler::LoadGameFromFile(const tWString&)
+    void* mainMenuUpdate = nullptr;        // cLuxMainMenu vftable slot 6 (iUpdateable::Update)
+};
+
+[[nodiscard]] bool ResolveSessionTargets(HMODULE executable,
+                                         SessionMapping& mapping,
+                                         std::wstring& error);
+
 } // namespace atdd::target

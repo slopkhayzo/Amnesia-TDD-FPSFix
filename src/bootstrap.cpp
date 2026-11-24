@@ -155,6 +155,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
 
     config::Features unimplementedFeatures = loaded.settings.features;
     unimplementedFeatures.renderUnlock = false;
+    unimplementedFeatures.presentationLimiter = false;
     unimplementedFeatures.cameraInterpolation = false;
     unimplementedFeatures.handsRootInterpolation = false;
     unimplementedFeatures.worldRootInterpolation = false;
@@ -169,7 +170,41 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
                    L"this milestone and will remain disabled.");
     }
 
-    if (loaded.settings.telemetryEnabled || loaded.settings.motionTraceEnabled ||
+    telemetry::Extensions extensions{};
+    extensions.frameTrace = loaded.settings.frameTraceEnabled;
+    extensions.earlyPresent = loaded.settings.earlyPresent;
+    if (loaded.settings.features.presentationLimiter) {
+        extensions.limiterTargetFps = loaded.settings.targetFps;
+        if (loaded.settings.targetFps == 0) {
+            log::Write(log::Level::warning,
+                       L"PresentationLimiter is on but [Timing] TargetFPS is 0; no limit.");
+        }
+    }
+    extensions.session = loaded.settings.session;
+    if (!loaded.settings.frameTracePath.empty()) {
+        extensions.frameTracePath = loaded.settings.frameTracePath;
+    } else if (loaded.settings.session.mode != config::SessionMode::off) {
+        extensions.frameTracePath = loaded.settings.session.outputDir + L"\\frames.csv";
+    } else {
+        extensions.frameTracePath = ReplaceExtension(pluginPath, L".frames.csv");
+    }
+    extensions.census = loaded.settings.census;
+    extensions.renderThread = loaded.settings.renderThread;
+    extensions.renderThreadStableFrames = loaded.settings.renderThreadStableFrames;
+    extensions.asyncPresent = loaded.settings.asyncPresent;
+    extensions.censusPath = loaded.settings.session.mode != config::SessionMode::off
+                                ? loaded.settings.session.outputDir + L"\\census.csv"
+                                : ReplaceExtension(pluginPath, L".census.csv");
+    if (!loaded.settings.overlayPath.empty()) {
+        log::Write(log::Level::info, L"Overlay INI: " + loaded.settings.overlayPath);
+    }
+    const bool extensionsRequested = extensions.frameTrace || extensions.earlyPresent ||
+                                     extensions.limiterTargetFps > 0 || extensions.census ||
+                                     extensions.renderThread ||
+                                     extensions.session.mode != config::SessionMode::off;
+
+    if (extensionsRequested || loaded.settings.telemetryEnabled ||
+        loaded.settings.motionTraceEnabled ||
         loaded.settings.features.renderUnlock ||
         loaded.settings.features.cameraInterpolation ||
         loaded.settings.features.handsRootInterpolation ||
@@ -181,6 +216,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
         loaded.settings.features.mouseOverlay) {
         std::wstring hookError;
         if (!telemetry::Initialize(GetModuleHandleW(nullptr),
+                                   extensions,
                                    loaded.settings.telemetryEnabled,
                                    loaded.settings.features.renderUnlock,
                                    loaded.settings.features.cameraInterpolation,

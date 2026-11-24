@@ -1,5 +1,7 @@
 #include "target_mapping.h"
 
+#include "rtti.h"
+
 #include <Windows.h>
 
 #include <array>
@@ -387,7 +389,113 @@ bool ResolveImportedFunction(const std::uint8_t* imageBase,
     return true;
 }
 
+// cLuxMainMenu::ExitMenu. GOG: /EH prolog helper; 2023 rebuild: inline SEH
+// frame. Both set mbExiting/mExitMessage at their build's offsets.
+constexpr std::array<std::uint8_t, 36> kMainMenuExitMenuBytes = {
+    0x6A, 0x2C, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xE8,
+    0x00, 0x00, 0x00, 0x00, 0x33, 0xFF, 0x57, 0x8B,
+    0xF1, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x8B, 0x5D,
+    0x08, 0xC6, 0x86, 0x69, 0x01, 0x00, 0x00, 0x01,
+    0x89, 0x9E, 0x6C, 0x01,
+};
+constexpr std::array<std::uint8_t, 64> kMainMenuExitMenuBuild2023Bytes = {
+    0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x00, 0x00,
+    0x00, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00,
+    0x50, 0x83, 0xEC, 0x2C, 0xA1, 0x00, 0x00, 0x00,
+    0x00, 0x33, 0xC5, 0x89, 0x45, 0xF0, 0x53, 0x56,
+    0x57, 0x50, 0x8D, 0x45, 0xF4, 0x64, 0xA3, 0x00,
+    0x00, 0x00, 0x00, 0x6A, 0x00, 0x8B, 0xF1, 0xE8,
+    0x00, 0x00, 0x00, 0x00, 0x8B, 0x5D, 0x08, 0xC6,
+    0x86, 0x8D, 0x01, 0x00, 0x00, 0x01, 0x89, 0x9E,
+};
+// cLuxSaveHandler::LoadGameFromFile.
+constexpr std::array<std::uint8_t, 42> kSaveHandlerLoadGameBytes = {
+    0x6A, 0x28, 0xB8, 0x00, 0x00, 0x00, 0x00, 0xE8,
+    0x00, 0x00, 0x00, 0x00, 0x89, 0x4D, 0xD0, 0x8B,
+    0x7D, 0x08, 0x8D, 0x45, 0xD4, 0x57, 0x50, 0xE8,
+    0x00, 0x00, 0x00, 0x00, 0x59, 0x59, 0x83, 0x65,
+    0xFC, 0x00, 0x83, 0x78, 0x14, 0x10, 0x72, 0x02,
+    0x8B, 0x00,
+};
+constexpr std::array<std::uint8_t, 64> kSaveHandlerLoadGameBuild2023Bytes = {
+    0x55, 0x8B, 0xEC, 0x6A, 0xFF, 0x68, 0x00, 0x00,
+    0x00, 0x00, 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00,
+    0x50, 0x83, 0xEC, 0x24, 0xA1, 0x00, 0x00, 0x00,
+    0x00, 0x33, 0xC5, 0x89, 0x45, 0xF0, 0x53, 0x56,
+    0x57, 0x50, 0x8D, 0x45, 0xF4, 0x64, 0xA3, 0x00,
+    0x00, 0x00, 0x00, 0x8B, 0xD9, 0x8B, 0x7D, 0x08,
+    0x8D, 0x45, 0xD4, 0x57, 0x50, 0xE8, 0x00, 0x00,
+    0x00, 0x00, 0x83, 0xC4, 0x08, 0xBE, 0x10, 0x00,
+};
+
+const IMAGE_SECTION_HEADER* FindText(const std::uint8_t* imageBase, std::wstring& error) {
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imageBase);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        error = L"Invalid DOS header in main executable mapping";
+        return nullptr;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(imageBase + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
+        error = L"Invalid PE32 header in main executable mapping";
+        return nullptr;
+    }
+    const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
+    for (unsigned int index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
+        if (std::memcmp(sections[index].Name, ".text", 5) == 0 &&
+            (sections[index].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) {
+            return &sections[index];
+        }
+    }
+    error = L"Executable .text section was not found";
+    return nullptr;
+}
+
 } // namespace
+
+bool ResolveSessionTargets(const HMODULE executable, SessionMapping& mapping,
+                           std::wstring& error) {
+    if (executable == nullptr) {
+        error = L"Main executable module is unavailable";
+        return false;
+    }
+    const auto* imageBase = reinterpret_cast<const std::uint8_t*>(executable);
+    const IMAGE_SECTION_HEADER* text = FindText(imageBase, error);
+    if (text == nullptr) {
+        return false;
+    }
+    const Pattern exitMenuPattern{
+        kMainMenuExitMenuBytes, "xxx????x????xxxxxx????xxxxxxxxxxxxxx",
+        L"cLuxMainMenu::ExitMenu",
+        kMainMenuExitMenuBuild2023Bytes,
+        "xxxxxx????xxxxxxxxxxx????xxxxxxxxxxxxxx????xxxxx????xxxxxxxxxxxx"};
+    const Pattern loadGamePattern{
+        kSaveHandlerLoadGameBytes, "xxx????x????xxxxxxxxxxxx????xxxxxxxxxxxxxx",
+        L"cLuxSaveHandler::LoadGameFromFile",
+        kSaveHandlerLoadGameBuild2023Bytes,
+        "xxxxxx????xxxxxxxxxxx????xxxxxxxxxxxxxx????xxxxxxxxxxx????xxxxxx"};
+    if (!ValidatePattern(imageBase, *text, exitMenuPattern, mapping.mainMenuExitMenu, error) ||
+        !ValidatePattern(imageBase, *text, loadGamePattern, mapping.saveHandlerLoadGame,
+                         error)) {
+        return false;
+    }
+    void* const* vtable = rtti::FindVtable(executable, "cLuxMainMenu", error);
+    if (vtable == nullptr) {
+        error = L"cLuxMainMenu: " + error;
+        return false;
+    }
+    constexpr std::size_t kUpdateSlot = 6;
+    void* update = vtable[kUpdateSlot];
+    const auto textBegin = reinterpret_cast<std::uintptr_t>(imageBase) + text->VirtualAddress;
+    const auto textEnd = textBegin + text->Misc.VirtualSize;
+    const auto updateAddress = reinterpret_cast<std::uintptr_t>(update);
+    if (updateAddress < textBegin || updateAddress >= textEnd) {
+        error = L"cLuxMainMenu::Update: vftable slot does not point into .text";
+        return false;
+    }
+    mapping.mainMenuUpdate = update;
+    return true;
+}
 
 bool ResolveAndValidate(const HMODULE executable, Mapping& mapping, std::wstring& error) {
     if (executable == nullptr) {

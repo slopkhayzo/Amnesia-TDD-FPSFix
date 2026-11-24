@@ -27,11 +27,16 @@ std::wstring TrimAndLower(std::wstring value) {
     return normalized;
 }
 
-bool ReadValue(const std::wstring& path,
-               const wchar_t* section,
-               const wchar_t* key,
-               std::wstring& value) {
-    wchar_t buffer[128]{};
+// Optional overlay INI named by AMNESIATDD_FPSFIX_OVERLAY. Its keys win over
+// the sibling INI, so test sessions can change settings without editing the
+// installed file.
+std::wstring g_overlayPath;
+
+bool ReadValueFrom(const std::wstring& path,
+                   const wchar_t* section,
+                   const wchar_t* key,
+                   std::wstring& value) {
+    wchar_t buffer[512]{};
     const DWORD copied = GetPrivateProfileStringW(
         section, key, kMissingValue, buffer, static_cast<DWORD>(std::size(buffer)), path.c_str());
     if (copied == 0 || std::wstring_view(buffer) == kMissingValue) {
@@ -39,6 +44,29 @@ bool ReadValue(const std::wstring& path,
     }
     value.assign(buffer, copied);
     return true;
+}
+
+bool ReadValue(const std::wstring& path,
+               const wchar_t* section,
+               const wchar_t* key,
+               std::wstring& value) {
+    if (!g_overlayPath.empty() && ReadValueFrom(g_overlayPath, section, key, value)) {
+        return true;
+    }
+    return ReadValueFrom(path, section, key, value);
+}
+
+std::wstring Trim(const std::wstring& value) {
+    const auto isNotSpace = [](const wchar_t ch) { return std::iswspace(ch) == 0; };
+    const auto first = std::find_if(value.begin(), value.end(), isNotSpace);
+    const auto last = std::find_if(value.rbegin(), value.rend(), isNotSpace).base();
+    return first >= last ? std::wstring{} : std::wstring(first, last);
+}
+
+void ReadString(const std::wstring& path, const wchar_t* section, const wchar_t* key,
+                std::wstring& value) {
+    std::wstring raw;
+    value = ReadValue(path, section, key, raw) ? Trim(raw) : std::wstring{};
 }
 
 bool ParseBool(const std::wstring& raw, bool& value) {
@@ -133,6 +161,50 @@ bool ReadBoundedUnsigned(const std::wstring& path,
     return true;
 }
 
+bool ReadSession(const std::wstring& path, SessionSettings& session, std::wstring& error) {
+    std::wstring mode;
+    ReadString(path, L"Session", L"Mode", mode);
+    mode = TrimAndLower(mode);
+    if (mode.empty() || mode == L"off") {
+        session.mode = SessionMode::off;
+    } else if (mode == L"record") {
+        session.mode = SessionMode::record;
+    } else if (mode == L"play") {
+        session.mode = SessionMode::play;
+    } else if (mode == L"idle") {
+        session.mode = SessionMode::idle;
+    } else {
+        error = L"Invalid [Session] Mode (off, record, play, idle): " + mode;
+        return false;
+    }
+    ReadString(path, L"Session", L"OutputDir", session.outputDir);
+    ReadString(path, L"Session", L"Recording", session.recordingPath);
+    if (session.mode != SessionMode::off && session.outputDir.empty()) {
+        error = L"[Session] OutputDir is required when a session is active";
+        return false;
+    }
+    if ((session.mode == SessionMode::record || session.mode == SessionMode::play) &&
+        session.recordingPath.empty()) {
+        error = L"[Session] Recording is required for record and play sessions";
+        return false;
+    }
+    return ReadBool(path, L"Session", L"AutoLoad", true, session.autoLoad, error) &&
+           ReadBool(path, L"Session", L"Unattended", session.mode != SessionMode::record,
+                    session.unattended, error) &&
+           ReadBool(path, L"Session", L"QuitWhenDone", session.mode != SessionMode::record,
+                    session.quitWhenDone, error) &&
+           ReadBoundedUnsigned(path, L"Session", L"MenuDelayTicks", 180, 1, 36000,
+                               session.menuDelayTicks, error) &&
+           ReadBoundedUnsigned(path, L"Session", L"Seconds", 60, 1, 36000,
+                               session.seconds, error) &&
+           ReadBoundedUnsigned(path, L"Session", L"StartupTimeoutSeconds", 180, 10, 3600,
+                               session.startupTimeoutSeconds, error) &&
+           ReadBoundedUnsigned(path, L"Session", L"CaptureAtTick", 0, 0, 10000000,
+                               session.captureAtTick, error) &&
+           ReadBoundedUnsigned(path, L"Session", L"CaptureFrames", 90, 1, 1000,
+                               session.captureFrames, error);
+}
+
 } // namespace
 
 LoadResult Load(const std::wstring& path) {
@@ -143,6 +215,18 @@ LoadResult Load(const std::wstring& path) {
     }
 
     auto& settings = result.settings;
+    wchar_t overlay[MAX_PATH]{};
+    const DWORD overlayLength = GetEnvironmentVariableW(
+        L"AMNESIATDD_FPSFIX_OVERLAY", overlay, static_cast<DWORD>(std::size(overlay)));
+    if (overlayLength > 0 && overlayLength < std::size(overlay)) {
+        if (GetFileAttributesW(overlay) == INVALID_FILE_ATTRIBUTES) {
+            result.error = L"Overlay INI named by AMNESIATDD_FPSFIX_OVERLAY not found: " +
+                           std::wstring(overlay);
+            return result;
+        }
+        g_overlayPath = overlay;
+        settings.overlayPath = overlay;
+    }
     if (!ReadBool(path, L"General", L"Enabled", true, settings.enabled, result.error) ||
         !ReadBool(path, L"General", L"Diagnostics", true, settings.diagnostics, result.error) ||
         !ReadBool(path, L"Telemetry", L"Enabled", true,
@@ -173,9 +257,22 @@ LoadResult Load(const std::wstring& path) {
                   settings.features.imageTrailTiming, result.error) ||
         !ReadBool(path, L"Features", L"MouseOverlay", false,
                   settings.features.mouseOverlay, result.error) ||
-        !ReadTargetFps(path, settings.targetFps, result.error)) {
+        !ReadTargetFps(path, settings.targetFps, result.error) ||
+        !ReadBool(path, L"Telemetry", L"FrameTrace", false,
+                  settings.frameTraceEnabled, result.error) ||
+        !ReadBool(path, L"Experimental", L"EarlyPresent", false,
+                  settings.earlyPresent, result.error) ||
+        !ReadBool(path, L"Probe", L"Census", false, settings.census, result.error) ||
+        !ReadBool(path, L"RenderThread", L"Enabled", false, settings.renderThread,
+                  result.error) ||
+        !ReadBoundedUnsigned(path, L"RenderThread", L"StableFrames", 120, 1, 100000,
+                             settings.renderThreadStableFrames, result.error) ||
+        !ReadBool(path, L"RenderThread", L"AsyncPresent", true, settings.asyncPresent,
+                  result.error) ||
+        !ReadSession(path, settings.session, result.error)) {
         return result;
     }
+    ReadString(path, L"Telemetry", L"FrameTracePath", settings.frameTracePath);
 
     result.ok = true;
     return result;

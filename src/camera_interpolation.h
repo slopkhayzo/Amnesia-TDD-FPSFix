@@ -60,6 +60,14 @@ public:
                                         const Pose& pose) noexcept;
     [[nodiscard]] SampleResult Evaluate(const clock::Sample& clockSample) const noexcept;
     [[nodiscard]] std::size_t SnapshotCount() const noexcept { return count_; }
+    // The most recently published completed pose, if any.
+    [[nodiscard]] bool Latest(Pose& pose, std::uint64_t& serial) const noexcept {
+        if (count_ == 0) return false;
+        const Snapshot& snapshot = At(count_ - 1);
+        pose = snapshot.pose;
+        serial = snapshot.serial;
+        return true;
+    }
 
 private:
     struct Snapshot {

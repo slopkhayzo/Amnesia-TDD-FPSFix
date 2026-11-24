@@ -3,7 +3,13 @@
 #include "camera_runtime.h"
 #include "enemy_pose_runtime.h"
 #include "frame_cadence.h"
+#include "census.h"
+#include "render_thread.h"
+#include "frame_capture.h"
+#include "frame_trace.h"
 #include "hands_runtime.h"
+#include "iat_hook.h"
+#include "session.h"
 #include "image_trail_timing.h"
 #include "logger.h"
 #include "motion_trace.h"
@@ -411,6 +417,18 @@ enum class RenderUnlockState : std::uint32_t {
 };
 
 std::atomic<RenderUnlockState> g_renderUnlockState{RenderUnlockState::disabled};
+
+// Phase 0/0b: frame trace and early present. Main thread only.
+using SdlGlSwapWindow = void(__cdecl*)(void* window);
+SdlGlSwapWindow g_originalSwapWindow = nullptr;
+void* g_swapWindow = nullptr;
+bool g_frameTraceEnabled = false;
+bool g_earlyPresentEnabled = false;
+bool g_skipNextSwap = false;
+bool g_inTickForPresent = false;
+std::uint32_t g_earlyPresents = 0;
+std::uint32_t g_skippedSwaps = 0;
+
 constexpr std::size_t kEngineLimitFpsOffset = 0x28;
 constexpr std::size_t kEngineLogicTimerOffset = 0x18;
 constexpr std::size_t kLogicTimerLocalTimeOffset = 0x00;
@@ -821,6 +839,192 @@ bool ReadLogicTimerAlpha(const double qpcSeconds,
     return clock::LogicTimerAlpha(localTime, stepMilliseconds,
                                   speedMultiplier, nowMilliseconds,
                                   presentationDelayTicks, alpha, &rawAlpha);
+}
+
+// The logic timer's next due time (SDL ms) and its wall-clock tick interval.
+bool ReadLogicTimerSchedule(double& nextTickMilliseconds, double& intervalMilliseconds) noexcept {
+    if (g_logicTimer == nullptr || !g_sdlQpcOffsetValid ||
+        !IsReadableMemory(g_logicTimer, kLogicTimerReadableBytes)) {
+        return false;
+    }
+    const auto* bytes = static_cast<const std::uint8_t*>(g_logicTimer);
+    nextTickMilliseconds = *reinterpret_cast<const double*>(bytes + kLogicTimerLocalTimeOffset);
+    const double step =
+        *reinterpret_cast<const double*>(bytes + kLogicTimerStepMillisecondsOffset);
+    const double speed =
+        *reinterpret_cast<const double*>(bytes + kLogicTimerSpeedMultiplierOffset);
+    if (!std::isfinite(nextTickMilliseconds) || !std::isfinite(step) || !std::isfinite(speed) ||
+        step < 1.0 || speed < 0.01) {
+        return false;
+    }
+    intervalMilliseconds = step / speed;
+    return true;
+}
+
+// Frame-trace description of this frame's interpolation: which pair, alpha,
+// and the wall time (QPC ms) the shown state belongs to. Tick N is due at
+// next - (current + 1 - N) intervals; the frame shows older + alpha.
+frame_trace::ClockInfo DescribeFrameClock(const clock::Sample& sample,
+                                          const std::uint64_t currentSerial,
+                                          const double rawAlpha,
+                                          const double delayTicks) noexcept {
+    frame_trace::ClockInfo info{};
+    info.currentSerial = currentSerial;
+    info.olderSerial = sample.olderSerial;
+    info.newerSerial = sample.newerSerial;
+    info.alpha = sample.alpha;
+    info.rawAlpha = rawAlpha;
+    info.delayTicks = delayTicks;
+    info.sampleKind = static_cast<std::uint32_t>(sample.kind);
+    const bool usable = sample.kind == clock::SampleKind::interpolated ||
+                        sample.kind == clock::SampleKind::clampedToOldest ||
+                        sample.kind == clock::SampleKind::clampedToNewest;
+    double next = 0.0;
+    double interval = 0.0;
+    if (usable && sample.newerSerial != 0 && sample.newerSerial <= currentSerial &&
+        ReadLogicTimerSchedule(next, interval)) {
+        const double ticksBack =
+            static_cast<double>(currentSerial - sample.newerSerial) + 2.0 - sample.alpha;
+        info.contentQpcMs = next - ticksBack * interval - g_sdlQpcOffsetMilliseconds;
+        info.valid = std::isfinite(info.contentQpcMs);
+    }
+    return info;
+}
+
+struct SwapArgs {
+    void* window = nullptr;
+    bool capture = false;
+    frame_capture::FrameInfo info{};
+    std::int64_t beginQpc = 0;
+    std::int64_t endQpc = 0;
+};
+
+// Main thread: what a capture of the frame being presented needs to know.
+bool BuildCaptureInfo(frame_capture::FrameInfo& info) noexcept {
+    if (!frame_capture::Armed() || g_inTickForPresent) return false;
+    info.sessionTick = session::CurrentTick();
+    frame_trace::ClockInfo clockInfo{};
+    if (frame_trace::PendingFrameClock(clockInfo)) {
+        info.tickSerial = clockInfo.currentSerial;
+        info.olderSerial = clockInfo.olderSerial;
+        info.newerSerial = clockInfo.newerSerial;
+        info.alpha = clockInfo.alpha;
+        info.clockValid = clockInfo.valid;
+    }
+    return true;
+}
+
+// The present, on whichever thread owns the game's GL context.
+void SwapJob(void* arg) {
+    auto* args = static_cast<SwapArgs*>(arg);
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    args->beginQpc = now.QuadPart;
+    if (args->capture) {
+        frame_capture::BeforePresent(args->window, args->info);
+    }
+    g_originalSwapWindow(args->window);
+    QueryPerformanceCounter(&now);
+    args->endQpc = now.QuadPart;
+}
+
+// Asynchronous present (render thread owns the context): one in flight.
+bool g_asyncPresentEnabled = false;
+SwapArgs g_asyncSwap{};
+bool g_asyncSwapPending = false;
+bool g_asyncSwapEarly = false;
+std::uint32_t g_asyncPresents = 0;
+
+void CompleteAsyncPresent() noexcept {
+    if (!g_asyncSwapPending) return;
+    render_thread::WaitIdle();
+    g_asyncSwapPending = false;
+    frame_trace::SwapAt(g_asyncSwap.beginQpc, g_asyncSwap.endQpc, g_asyncSwapEarly);
+}
+
+// Presents the last drawn frame: handed to the render thread without waiting
+// when it owns the context and AsyncPresent is on, else synchronously.
+void Present(void* window, const bool early) noexcept {
+    CompleteAsyncPresent();
+    SwapArgs args{};
+    args.window = window;
+    args.capture = BuildCaptureInfo(args.info);
+    if (g_asyncPresentEnabled && render_thread::OwnsContext() && !g_inTickForPresent) {
+        g_asyncSwap = args;
+        g_asyncSwapEarly = early;
+        g_asyncSwapPending = render_thread::Submit(&SwapJob, &g_asyncSwap);
+        if (g_asyncSwapPending) {
+            ++g_asyncPresents;
+            return;
+        }
+        frame_trace::SwapAt(g_asyncSwap.beginQpc, g_asyncSwap.endQpc, early);
+        return;
+    }
+    frame_trace::SwapBegin();
+    const census::Phase phaseBeforeSwap = census::CurrentPhase();
+    census::SetPhase(census::Phase::present);
+    render_thread::Run(&SwapJob, &args, false);
+    census::SetPhase(phaseBeforeSwap);
+    frame_trace::SwapEnd(early);
+}
+
+void __cdecl SwapWindowDetour(void* window) {
+    g_swapWindow = window;
+    if (g_skipNextSwap && !g_inTickForPresent) {
+        // This frame was presented right after it was drawn (EarlyPresent).
+        g_skipNextSwap = false;
+        ++g_skippedSwaps;
+        return;
+    }
+    Present(window, false);
+}
+
+// Frame limiter: every frame starts (OnDraw) at least one interval after the
+// previous one. Waiting before the frame, after the pass's ticks, keeps the
+// draw-to-present time the same in every frame, so content timing is not
+// disturbed; a frame that is already late starts at once and the next one is
+// measured from it (no catch-up frames shorter than the interval).
+std::int64_t g_limiterInterval = 0;   // QPC counts; 0 = off
+std::int64_t g_limiterNext = 0;
+HANDLE g_limiterTimer = nullptr;
+std::uint32_t g_limiterWaits = 0;
+std::uint32_t g_limiterLate = 0;
+
+void PaceFrameStart() noexcept {
+    if (g_limiterInterval <= 0) return;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (g_limiterNext == 0 || now.QuadPart >= g_limiterNext) {
+        if (g_limiterNext != 0) ++g_limiterLate;
+        g_limiterNext = now.QuadPart + g_limiterInterval;
+        return;
+    }
+    const std::int64_t spinCounts = g_qpcFrequency.QuadPart / 2000; // last 0.5 ms
+    const std::int64_t remaining = g_limiterNext - now.QuadPart;
+    if (g_limiterTimer != nullptr && remaining > spinCounts) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>((remaining - spinCounts) * 10'000'000 /
+                                              g_qpcFrequency.QuadPart);
+        if (SetWaitableTimer(g_limiterTimer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(g_limiterTimer, 50);
+        }
+    }
+    do {
+        YieldProcessor();
+        QueryPerformanceCounter(&now);
+    } while (now.QuadPart < g_limiterNext);
+    ++g_limiterWaits;
+    g_limiterNext += g_limiterInterval;
+}
+
+void PresentEarly() noexcept {
+    if (!g_earlyPresentEnabled || g_swapWindow == nullptr || g_inTickForPresent ||
+        g_originalSwapWindow == nullptr) {
+        return;
+    }
+    Present(g_swapWindow, true);
+    g_skipNextSwap = true;
+    ++g_earlyPresents;
 }
 
 std::int32_t SaturatingAddMouse(const std::int32_t value,
@@ -1561,7 +1765,42 @@ const wchar_t* RenderUnlockStateName(const RenderUnlockState state) {
     return L"unknown";
 }
 
+void EngineRunBody(void* self);
+
 void __fastcall EngineRunDetour(void* self, void*) {
+    census::SetMainThread();
+    render_thread::SetMainThread();
+    session::OnEngine(self);
+    EngineRunBody(self);
+    CompleteAsyncPresent();
+    render_thread::Shutdown();
+    census::Write();
+    if (g_asyncPresentEnabled) {
+        log::Write(log::Level::info, L"Asynchronous presents: " +
+                                         std::to_wstring(g_asyncPresents) + L".");
+    }
+    // The main loop has ended: flush what the session and trace still hold.
+    session::OnEngineExit();
+    frame_trace::Shutdown();
+    if (g_limiterInterval > 0) {
+        log::Write(log::Level::info,
+                   L"Presentation limiter: " + std::to_wstring(g_limiterWaits) +
+                       L" frames waited, " + std::to_wstring(g_limiterLate) +
+                       L" started late.");
+    }
+    if (g_earlyPresentEnabled) {
+        log::Write(log::Level::info,
+                   L"Early present: " + std::to_wstring(g_earlyPresents) +
+                       L" frames presented after drawing, " +
+                       std::to_wstring(g_skippedSwaps) + L" deferred swaps skipped.");
+    }
+}
+
+void EngineRunBody(void* self) {
+    if (!g_renderUnlockEnabled && !g_interpolationClockEnabled) {
+        g_originalEngineRun(self);
+        return;
+    }
     if (self == nullptr) {
         if (g_renderUnlockEnabled) {
             g_renderUnlockState.store(RenderUnlockState::rejected,
@@ -1767,7 +2006,19 @@ hands::Matrix* __fastcall SubMeshGetModelMatrixDetour(void* self, void*, void* f
     return const_cast<hands::Matrix*>(result);
 }
 
+void MouseSdlUpdateBody(void* self);
+
 void __fastcall MouseSdlUpdateDetour(void* self, void*) {
+    if (!g_mousePresentationAcquisitionEnabled) {
+        // Hooked only for the session (MouseOverlay off): stock behaviour.
+        g_originalMouseSdlUpdate(self);
+    } else {
+        MouseSdlUpdateBody(self);
+    }
+    session::OnMouseUpdated(self);
+}
+
+void MouseSdlUpdateBody(void* self) {
     if (self == nullptr) {
         g_originalMouseSdlUpdate(self);
         return;
@@ -1976,15 +2227,31 @@ void __fastcall UpdaterRunMessageDetour(void* self, void*, const int message, co
     // later from cScene::Render leaves the stock main/pause cursor one fixed
     // update behind even though inventory-specific drawing can appear current.
     if (message == 2) { // eUpdateableMessage_OnDraw
+        PaceFrameStart();
+        CompleteAsyncPresent();
+        census::SetPhase(census::Phase::onDraw);
+        frame_trace::OnDrawBegin();
         ApplyGuiMousePresentation();
+    } else if (message == 3) { // eUpdateableMessage_OnPostRender
+        census::SetPhase(census::Phase::postRender);
+    } else if (message == 4) { // eUpdateableMessage_PreUpdate: a tick begins
+        g_inTickForPresent = true;
+        census::SetPhase(census::Phase::tick);
+        frame_trace::TickBegin();
+        session::OnTickBegin();
     }
     g_originalUpdaterRunMessage(self, message, value);
     switch (message) {
     case 2: // eUpdateableMessage_OnDraw
         g_onDrawMessages.fetch_add(1, std::memory_order_relaxed);
+        census::SetPhase(census::Phase::other);
+        frame_trace::OnDrawEnd();
         break;
     case 3: // eUpdateableMessage_OnPostRender
         g_postRenderMessages.fetch_add(1, std::memory_order_relaxed);
+        census::SetPhase(census::Phase::other);
+        frame_trace::PostRenderEnd();
+        PresentEarly();
         break;
     case 6: // eUpdateableMessage_PostUpdate; count only after every listener
             // returned.
@@ -1994,9 +2261,13 @@ void __fastcall UpdaterRunMessageDetour(void* self, void*, const int message, co
             const clock::PublishResult published =
                 g_presentationClock.Publish(serial, QpcSeconds());
             RecordClockReset(published.resetReason);
+            bool cameraCapturedThisTick = false;
             if (g_cameraInterpolationEnabled) {
-                RecordCameraResult(
-                    g_cameraRuntime.CaptureCompletedTick(serial, g_presentationClock.Generation()));
+                const camera::FrameResult captured =
+                    g_cameraRuntime.CaptureCompletedTick(serial, g_presentationClock.Generation());
+                RecordCameraResult(captured);
+                cameraCapturedThisTick = captured == camera::FrameResult::captured ||
+                                         captured == camera::FrameResult::identityChanged;
             }
             if (g_handsInterpolationEnabled) {
                 RecordHandsResult(
@@ -2013,6 +2284,15 @@ void __fastcall UpdaterRunMessageDetour(void* self, void*, const int message, co
             if (g_worldPoseInterpolationEnabled) {
                 g_enemyPoseRuntime.CommitCompletedTick(serial, g_presentationClock.Generation());
             }
+            g_inTickForPresent = false;
+            census::SetPhase(census::Phase::other);
+            frame_trace::TickEnd();
+            if (session::Active()) {
+                camera::Pose pose{};
+                const bool havePose = cameraCapturedThisTick &&
+                                      g_cameraRuntime.ReadLatestCompletedPose(pose);
+                session::OnTickEnd(havePose ? &pose : nullptr);
+            }
         }
         break;
     default:
@@ -2020,8 +2300,23 @@ void __fastcall UpdaterRunMessageDetour(void* self, void*, const int message, co
     }
 }
 
+struct SceneRenderArgs {
+    void* scene;
+    float frameTime;
+    std::uint32_t flags;
+};
+
+void SceneRenderJob(void* arg) {
+    const auto* args = static_cast<const SceneRenderArgs*>(arg);
+    g_originalSceneRender(args->scene, args->frameTime, args->flags);
+}
+
 void __fastcall SceneRenderDetour(void* self, void*, const float frameTime,
                                   const std::uint32_t flags) {
+    if (census::Enabled()) {
+        census::OnFirstFrame();
+        census::SetPhase(census::Phase::render);
+    }
     LARGE_INTEGER presentationCounter{};
     QueryPerformanceCounter(&presentationCounter);
     g_frameCadence.RecordQpc(presentationCounter.QuadPart, g_qpcFrequency.QuadPart);
@@ -2056,6 +2351,12 @@ void __fastcall SceneRenderDetour(void* self, void*, const float frameTime,
     const clock::Sample clockSample = g_presentationClock.Evaluate(
         presentationSeconds, interpolationAlpha, phaseValid);
     RecordClockSample(clockSample);
+    if (frame_trace::Enabled()) {
+        frame_trace::RenderBegin(
+            DescribeFrameClock(clockSample, g_tickSerial.load(std::memory_order_relaxed),
+                               rawInterpolationAlpha, presentationDelayTicks),
+            presentationCounter.QuadPart);
+    }
 
     bool cameraApplied = false;
     camera::Pose authoritativePose{};
@@ -2170,7 +2471,9 @@ void __fastcall SceneRenderDetour(void* self, void*, const float frameTime,
         clockSample.alpha <= 1.0;
     g_particlePresentationAlpha =
         g_particlePresentationActive ? clockSample.alpha : 0.0;
-    g_originalSceneRender(self, frameTime, flags);
+    render_thread::BeforeFrame();
+    SceneRenderArgs renderArgs{self, frameTime, flags};
+    render_thread::Run(&SceneRenderJob, &renderArgs, true);
     g_particlePresentationActive = false;
     if (g_worldPoseInterpolationEnabled) {
         RecordEnemyPoseBatch(g_enemyPoseRuntime.EndRender());
@@ -2189,6 +2492,8 @@ void __fastcall SceneRenderDetour(void* self, void*, const float frameTime,
         g_cameraRestoreFailures.fetch_add(1, std::memory_order_relaxed);
         g_lastCameraResult.store(camera::FrameResult::applyFailed, std::memory_order_relaxed);
     }
+    frame_trace::RenderEnd();
+    census::SetPhase(census::Phase::other);
     g_sceneRenders.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -2929,7 +3234,8 @@ void RollBackHooks(const target::Mapping& mapping) {
 
 } // namespace
 
-bool Initialize(const HMODULE executable, const bool telemetryEnabled,
+bool Initialize(const HMODULE executable, const Extensions& extensions,
+                const bool telemetryEnabled,
                 const bool renderUnlockEnabled, const bool cameraInterpolationEnabled,
                 const bool handsInterpolationEnabled, const bool worldInterpolationEnabled,
                 const bool handsPoseInterpolationEnabled, const bool worldPoseInterpolationEnabled,
@@ -2964,14 +3270,24 @@ bool Initialize(const HMODULE executable, const bool telemetryEnabled,
                                     handsInterpolationEnabled || worldInterpolationEnabled ||
                                     handsPoseInterpolationEnabled || worldPoseInterpolationEnabled ||
                                     particleInterpolationEnabled || mouseAuditEnabled ||
-                                    motionTraceEnabled;
+                                    motionTraceEnabled || extensions.frameTrace ||
+                                    extensions.earlyPresent ||
+                                    extensions.limiterTargetFps > 0 || extensions.census ||
+                                    extensions.renderThread ||
+                                    extensions.session.mode != config::SessionMode::off;
     const bool interpolationClockEnabled = cameraInterpolationEnabled ||
                                            handsInterpolationEnabled ||
                                            worldInterpolationEnabled ||
                                            handsPoseInterpolationEnabled ||
                                            worldPoseInterpolationEnabled ||
                                            particleInterpolationEnabled;
-    const bool engineHookEnabled = renderUnlockEnabled || interpolationClockEnabled;
+    const bool sessionRequested = extensions.session.mode != config::SessionMode::off;
+    const bool swapHookEnabled = extensions.frameTrace || extensions.earlyPresent ||
+                                 extensions.renderThread ||
+                                 (sessionRequested && extensions.session.captureAtTick > 0);
+    const bool engineHookEnabled = renderUnlockEnabled || interpolationClockEnabled ||
+                                   sessionRequested || extensions.frameTrace ||
+                                   extensions.census || extensions.renderThread;
     if (timingHooksEnabled && !QueryPerformanceFrequency(&g_qpcFrequency)) {
         error =
             L"QueryPerformanceFrequency failed with Win32 error " + std::to_wstring(GetLastError());
@@ -2979,6 +3295,27 @@ bool Initialize(const HMODULE executable, const bool telemetryEnabled,
     }
     if (motionTraceEnabled &&
         !motion_trace::Initialize(motionTracePath, g_qpcFrequency.QuadPart, error)) {
+        return false;
+    }
+    if (sessionRequested && !session::Prepare(executable, extensions.session, error)) {
+        return false;
+    }
+    if (extensions.frameTrace &&
+        !frame_trace::Initialize(extensions.frameTracePath, g_qpcFrequency.QuadPart, error)) {
+        return false;
+    }
+    if (extensions.census && !census::Install(executable, extensions.censusPath, error)) {
+        return false;
+    }
+    if (extensions.renderThread &&
+        !render_thread::Configure(executable, extensions.renderThreadStableFrames, error)) {
+        return false;
+    }
+    g_asyncPresentEnabled = extensions.renderThread && extensions.asyncPresent;
+    if (sessionRequested && extensions.session.captureAtTick > 0 &&
+        !frame_capture::Configure(extensions.session.outputDir + L"\\captures",
+                                  extensions.session.captureAtTick,
+                                  extensions.session.captureFrames, error)) {
         return false;
     }
 
@@ -3154,6 +3491,19 @@ bool Initialize(const HMODULE executable, const bool telemetryEnabled,
             RollBackHooks(mapping);
             return false;
         }
+    } else if (sessionRequested) {
+        // Sessions record and replay the tick's mouse counts even without the overlay.
+        status = MH_CreateHook(mapping.mouseSdlUpdate, &MouseSdlUpdateDetour,
+                               reinterpret_cast<void**>(&g_originalMouseSdlUpdate));
+        if (status != MH_OK) {
+            error = HookError(L"MH_CreateHook(cMouseSDL::Update)", status);
+            RollBackHooks(mapping);
+            return false;
+        }
+    }
+    if (sessionRequested && !session::QueueHooks(error)) {
+        RollBackHooks(mapping);
+        return false;
     }
 
     g_cameraInterpolationEnabled = cameraInterpolationEnabled;
@@ -3237,7 +3587,7 @@ bool Initialize(const HMODULE executable, const bool telemetryEnabled,
     if (status == MH_OK && mouseAuditEnabled) {
         status = MH_QueueEnableHook(mapping.cameraAddYaw);
     }
-    if (status == MH_OK && mouseAuditEnabled) {
+    if (status == MH_OK && (mouseAuditEnabled || sessionRequested)) {
         status = MH_QueueEnableHook(mapping.mouseSdlUpdate);
     }
     if (status == MH_OK && mouseAuditEnabled) {
@@ -3256,6 +3606,48 @@ bool Initialize(const HMODULE executable, const bool telemetryEnabled,
         error = HookError(L"Enabling engine hooks", status);
         RollBackHooks(mapping);
         return false;
+    }
+
+    if (sessionRequested && !session::PatchImports(executable, error)) {
+        RollBackHooks(mapping);
+        return false;
+    }
+    if (swapHookEnabled) {
+        void** swapSlot = iat::FindSlot(executable, "SDL_GL_SwapWindow", error);
+        if (swapSlot == nullptr ||
+            !iat::Patch(swapSlot, reinterpret_cast<void*>(&SwapWindowDetour),
+                        reinterpret_cast<void**>(&g_originalSwapWindow), error)) {
+            error = L"SDL_GL_SwapWindow import: " + error;
+            RollBackHooks(mapping);
+            return false;
+        }
+        g_frameTraceEnabled = extensions.frameTrace;
+        g_earlyPresentEnabled = extensions.earlyPresent;
+    }
+    if (extensions.frameTrace) {
+        log::Write(log::Level::info,
+                   L"Frame trace enabled: " + extensions.frameTracePath +
+                       L" (one row per rendered frame; written off the render path).");
+    }
+    if (extensions.earlyPresent) {
+        log::Write(log::Level::warning,
+                   L"Experimental EarlyPresent: each frame is presented right after it is "
+                   L"drawn instead of after the next pass's ticks.");
+    }
+    if (extensions.limiterTargetFps > 0) {
+        g_limiterInterval = g_qpcFrequency.QuadPart / extensions.limiterTargetFps;
+        g_limiterTimer = CreateWaitableTimerExW(nullptr, nullptr,
+                                                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                TIMER_ALL_ACCESS);
+        log::Write(log::Level::info,
+                   L"Presentation limiter: frames start at least 1/" +
+                       std::to_wstring(extensions.limiterTargetFps) +
+                       L" s apart (waiting before each frame is drawn" +
+                       (g_limiterTimer != nullptr ? L", high-resolution timer)."
+                                                  : L", spinning).") +
+                       (extensions.earlyPresent ? L""
+                                                : L" Without EarlyPresent the engine's "
+                                                  L"deferred swap still follows the ticks."));
     }
 
     const auto rva = [executable](const void* address) {

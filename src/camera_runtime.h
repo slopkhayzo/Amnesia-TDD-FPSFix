@@ -56,6 +56,12 @@ public:
                                           Pose* after = nullptr) noexcept;
     [[nodiscard]] bool ReadActivePose(Pose& pose) const noexcept;
     [[nodiscard]] bool ReadAuthoritativePose(Pose& pose) const noexcept;
+    // The latest completed pose. After a successful CaptureCompletedTick it is
+    // that tick's pose (an unchanged pose is not appended again).
+    [[nodiscard]] bool ReadLatestCompletedPose(Pose& pose) const noexcept {
+        std::uint64_t serial = 0;
+        return history_.Latest(pose, serial);
+    }
     [[nodiscard]] bool ReadActiveAngularLimits(AngularLimits& limits) const noexcept;
     [[nodiscard]] void* ActiveCamera() const noexcept {
         return overrideActive_ ? overriddenCamera_ : nullptr;
