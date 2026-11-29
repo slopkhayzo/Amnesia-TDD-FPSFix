@@ -183,11 +183,12 @@ class Runtime {
 
         void* subMesh = nullptr;
         void* owner = nullptr;
-        std::array<Snapshot, clock::PresentationClock::kHistoryCapacity> snapshots{};
+        std::array<Snapshot, clock::PresentationClock::kLayerHistoryCapacity> snapshots{};
         std::size_t snapshotCount = 0;
         std::uint64_t generation = 0;
         std::uint64_t lastSeenSerial = 0;
         Matrix restore{};
+        Matrix written{};   // what the override put there; restored only if still there
         Matrix* overrideBuffer = nullptr;
         bool hasGeneration = false;
         bool occupied = false;

@@ -126,8 +126,11 @@ void FlushRecordBuffer() {
     g_buffer.clear();
 }
 
+bool g_quitRequested = false;
+
 void Quit(const wchar_t* reason) {
     Info(std::wstring(L"quitting the game (") + reason + L")");
+    g_quitRequested = true;
     if (g_engine != nullptr) {
         // cEngine::mbGameIsDone (+0x00); the main loop tests it every pass.
         *static_cast<volatile std::uint8_t*>(g_engine) = 1;
@@ -650,6 +653,9 @@ void OnTickBegin() noexcept {
     case Phase::running:
         break;
     case Phase::done:
+        if (g_quitRequested && g_engine != nullptr) {
+            *static_cast<volatile std::uint8_t*>(g_engine) = 1; // until the loop ends
+        }
         return;
     }
 

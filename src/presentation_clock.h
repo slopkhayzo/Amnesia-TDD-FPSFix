@@ -48,6 +48,10 @@ class PresentationClock {
     // Rendering only ever interpolates the immediately previous and current
     // completed fixed states. HPL's logic-timer residual supplies alpha.
     static constexpr std::size_t kHistoryCapacity = 2;
+    // Interpolation layers keep one completed tick more than the clock: with
+    // the render thread a frame keeps its (older, newer) pair while the next
+    // tick is published. Layers look snapshots up by serial.
+    static constexpr std::size_t kLayerHistoryCapacity = 3;
 
     [[nodiscard]] PublishResult Publish(std::uint64_t serial, double wallTime,
                                         bool discontinuity = false) noexcept;

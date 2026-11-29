@@ -42,7 +42,7 @@ struct SampleResult {
 
 class History {
 public:
-    static constexpr std::size_t kCapacity = clock::PresentationClock::kHistoryCapacity;
+    static constexpr std::size_t kCapacity = clock::PresentationClock::kLayerHistoryCapacity;
     static constexpr float kMaximumPositionDeltaPerTick = 5.0F;
     static constexpr float kMaximumOrientationDeltaPerTick = 2.09439510239F;
 

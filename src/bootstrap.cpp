@@ -191,10 +191,30 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
     extensions.census = loaded.settings.census;
     extensions.renderThread = loaded.settings.renderThread;
     extensions.renderThreadStableFrames = loaded.settings.renderThreadStableFrames;
+    extensions.renderThreadFinishOnMove = loaded.settings.renderThreadFinishOnMove;
+    extensions.renderThreadPumpWhileWaiting = loaded.settings.renderThreadPumpWhileWaiting;
+    extensions.renderThreadHiddenUploadWindow = loaded.settings.renderThreadHiddenUploadWindow;
+    extensions.renderThreadFreshQueries = loaded.settings.renderThreadFreshQueries;
+    extensions.renderThreadMarshalMainGl = loaded.settings.renderThreadMarshalMainGl;
+    extensions.renderThreadMarshalGlu = loaded.settings.renderThreadMarshalGlu;
+    extensions.renderThreadStressMoves = loaded.settings.renderThreadStressMoves;
     extensions.asyncPresent = loaded.settings.asyncPresent;
+    extensions.overlap = loaded.settings.overlap;
+    extensions.overlapWaitAtMessage = loaded.settings.overlapWaitAtMessage;
+    extensions.overlapWaitAtRva = loaded.settings.overlapWaitAtRva;
     extensions.censusPath = loaded.settings.session.mode != config::SessionMode::off
                                 ? loaded.settings.session.outputDir + L"\\census.csv"
                                 : ReplaceExtension(pluginPath, L".census.csv");
+    if (loaded.settings.session.mode != config::SessionMode::off) {
+        extensions.crashReportPath = loaded.settings.session.outputDir + L"\\crash.txt";
+    } else if (!loaded.settings.frameTracePath.empty()) {
+        const std::wstring& trace = loaded.settings.frameTracePath;
+        const std::size_t slash = trace.find_last_of(L"\\/");
+        extensions.crashReportPath =
+            slash == std::wstring::npos ? L"crash.txt" : trace.substr(0, slash) + L"\\crash.txt";
+    } else {
+        extensions.crashReportPath = ReplaceExtension(pluginPath, L".crash.txt");
+    }
     if (!loaded.settings.overlayPath.empty()) {
         log::Write(log::Level::info, L"Overlay INI: " + loaded.settings.overlayPath);
     }

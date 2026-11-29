@@ -22,7 +22,8 @@ struct FrameInfo {
 };
 
 [[nodiscard]] bool Configure(const std::wstring& directory, std::uint64_t startTick,
-                             unsigned int frames, std::wstring& error);
+                             unsigned int frames, unsigned int everyTicks,
+                             std::wstring& error);
 [[nodiscard]] bool Armed() noexcept;
 // Called on the presenting thread right before the swap of a frame.
 void BeforePresent(void* sdlWindow, const FrameInfo& info) noexcept;

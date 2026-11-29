@@ -123,6 +123,7 @@ void Runtime::Configure(const Functions& functions) noexcept {
 
 FrameResult Runtime::CaptureCompletedTick(const std::uint64_t tickSerial,
                                           const std::uint64_t clockGeneration) noexcept {
+    hasCapturedPose_ = false;
     if (scene_ == nullptr) {
         return FrameResult::noScene;
     }
@@ -141,6 +142,8 @@ FrameResult Runtime::CaptureCompletedTick(const std::uint64_t tickSerial,
         hasIdentity_ = false;
         return FrameResult::invalidCamera;
     }
+    capturedPose_ = current;
+    hasCapturedPose_ = true;
     if (!hasIdentity_ || identity_.viewport != selected.viewport ||
         identity_.world != selected.world || identity_.camera != selected.camera) {
         identity_ = selected;
@@ -437,6 +440,25 @@ bool Runtime::Restore() noexcept {
         return true;
     }
     const bool restored = RestoreState(overriddenCamera_, authoritativeState_);
+    overrideActive_ = false;
+    overriddenCamera_ = nullptr;
+    return restored;
+}
+
+bool Runtime::RestoreKeepingFrustum() noexcept {
+    if (!overrideActive_) {
+        return true;
+    }
+    // The frustum just computed from the presented pose stays for the frame
+    // in flight; everything else returns to the authoritative state, and the
+    // frustum is marked dirty so the next GetFrustum after the frame
+    // recomputes it from that state.
+    SavedState state = authoritativeState_;
+    if (!ReadAt(overriddenCamera_, kCameraFrustumOffset, state.frustum)) {
+        return false;
+    }
+    state.flags[kCameraFrustumUpdatedOffset - kCameraFlagsOffset] = 1;
+    const bool restored = RestoreState(overriddenCamera_, state);
     overrideActive_ = false;
     overriddenCamera_ = nullptr;
     return restored;

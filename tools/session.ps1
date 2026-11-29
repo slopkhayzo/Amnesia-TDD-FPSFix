@@ -37,6 +37,7 @@ param(
     [int]$TargetFps = 0,               # frame limiter (PresentationLimiter); 0 = off
     [switch]$NoFrameTrace,
     [string]$Set = '',                 # 'Section.Key=Value;Section.Key=Value' overlay overrides
+    [string]$GameEnv = '',             # 'NAME=VALUE;NAME=VALUE' for the game process only
     [switch]$Install,                  # use build\bin's ASI for this session, then restore
     [int]$TimeoutMinutes = 0,
     [switch]$InQueue,
@@ -138,6 +139,9 @@ $settingsBackups = foreach ($file in $settingsFiles) {
     Copy-Item $file $copy -Force
     [pscustomobject]@{ Original = $file; Copy = $copy }
 }
+# Session saves left behind by an interrupted run (they show as "invalid save
+# file syntax" in the game's load list).
+Get-ChildItem $profileDir -Filter 'zz_session_*.sav' -File | Remove-Item -Force
 $savesBefore = @(Get-ChildItem $profileDir -Filter '*.sav' -File | ForEach-Object Name)
 $profilesBefore = @(Get-ChildItem $mainDir -Directory | ForEach-Object Name)
 $asiBackup = $null
@@ -242,9 +246,17 @@ try {
     # --- run the game
     $logStart = if (Test-Path $pluginLog) { (Get-Item $pluginLog).Length } else { 0 }
     $env:AMNESIATDD_FPSFIX_OVERLAY = $overlayPath
+    $gameEnvNames = @()
+    foreach ($item in ($GameEnv -split ';' | Where-Object { $_.Trim() })) {
+        if ($item -notmatch '^\s*([^=]+)=(.*)$') { throw "Bad -GameEnv item: $item" }
+        Set-Item -Path "Env:$($Matches[1].Trim())" -Value $Matches[2]
+        $gameEnvNames += $Matches[1].Trim()
+        Say "Game environment: $($Matches[1].Trim())=$($Matches[2])"
+    }
     Say "Starting $exe ($Action $Name)"
     $process = Start-Process -FilePath $exe -WorkingDirectory $gameDir -PassThru
     $env:AMNESIATDD_FPSFIX_OVERLAY = $null
+    foreach ($name in $gameEnvNames) { Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue }
     if (-not $process.WaitForExit($TimeoutMinutes * 60 * 1000)) {
         Say "The game did not quit within $TimeoutMinutes minutes; ending it."
         Stop-Process -Id $process.Id -Force
@@ -272,6 +284,7 @@ try {
 } finally {
     # --- put everything back
     foreach ($backup in $settingsBackups) { Copy-Item $backup.Copy $backup.Original -Force }
+    if ($sessionSave -and (Test-Path $sessionSave)) { Remove-Item $sessionSave -Force }
     if (-not $free) {
         $savesAfter = @(Get-ChildItem $profileDir -Filter '*.sav' -File | ForEach-Object Name)
         foreach ($new in ($savesAfter | Where-Object { $_ -notin $savesBefore })) {

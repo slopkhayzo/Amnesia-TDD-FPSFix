@@ -386,6 +386,7 @@ void Runtime::PrepareAttachmentVector(const std::size_t beginOffset,
         slot.entity = attachment;
         slot.world = world;
         slot.restore = *world;
+        slot.written = interpolated;
         *world = interpolated;
         ++attachmentBatch_.applied;
     }
@@ -485,7 +486,9 @@ std::uint32_t Runtime::EndRender() noexcept {
     for (std::size_t index = attachmentSlotCount_; index > 0; --index) {
         AttachmentSlot& slot = attachmentSlots_[index - 1];
         if (IsWritable(slot.world, sizeof(Matrix))) {
-            *slot.world = slot.restore;
+            if (std::memcmp(slot.world, &slot.written, sizeof(Matrix)) == 0) {
+                *slot.world = slot.restore;
+            }
         } else {
             ++restoreFailures;
         }

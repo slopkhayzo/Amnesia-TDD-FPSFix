@@ -18,9 +18,20 @@ struct Extensions {
     unsigned int limiterTargetFps = 0;
     bool census = false;
     std::wstring censusPath;
+    std::wstring crashReportPath;          // render thread: fatal-exception stacks
     bool renderThread = false;              // plan Phase 3 (serial render thread)
     unsigned int renderThreadStableFrames = 120;
+    bool renderThreadFinishOnMove = false;
+    unsigned int renderThreadPumpWhileWaiting = 1;
+    bool renderThreadHiddenUploadWindow = true;
+    bool renderThreadFreshQueries = true;
+    bool renderThreadMarshalMainGl = true;
+    bool renderThreadMarshalGlu = true;
+    unsigned int renderThreadStressMoves = 0;
     bool asyncPresent = true;               // the present overlaps the next pass
+    bool overlap = false;                   // the next ticks overlap the render
+    unsigned int overlapWaitAtMessage = 0;  // bisect: tick waits at message N
+    unsigned int overlapWaitAtRva = 0;      // bisect: tick waits at this code address
     config::SessionSettings session{};
 };
 

@@ -62,11 +62,20 @@ public:
         std::uint64_t serial = 0;
         return history_.Latest(pose, serial);
     }
+    // The pose CaptureCompletedTick read from the camera this tick, whatever the
+    // history did with it (resets after hitches do not make it invalid).
+    [[nodiscard]] bool ReadCapturedPose(Pose& pose) const noexcept {
+        pose = capturedPose_;
+        return hasCapturedPose_;
+    }
     [[nodiscard]] bool ReadActiveAngularLimits(AngularLimits& limits) const noexcept;
     [[nodiscard]] void* ActiveCamera() const noexcept {
         return overrideActive_ ? overriddenCamera_ : nullptr;
     }
     [[nodiscard]] bool Restore() noexcept;
+    // Restore for a frame rendered while the next tick runs: keeps the frustum
+    // computed from the presented pose and marks it dirty.
+    [[nodiscard]] bool RestoreKeepingFrustum() noexcept;
 
 private:
     enum class SelectResult : std::uint32_t {
@@ -111,6 +120,8 @@ private:
     SavedState authoritativeState_{};
     bool hasIdentity_ = false;
     bool overrideActive_ = false;
+    Pose capturedPose_{};
+    bool hasCapturedPose_ = false;
 };
 
 [[nodiscard]] const wchar_t* FrameResultName(FrameResult result) noexcept;

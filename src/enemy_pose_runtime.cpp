@@ -251,7 +251,8 @@ StageResult Runtime::StageRagdollProp(void* prop, void* mesh,
 
 void Runtime::CommitCompletedTick(const std::uint64_t tickSerial,
                                   const std::uint64_t clockGeneration) noexcept {
-    if (renderActive_) (void)EndRender();
+    // With a frame in flight on the render thread the restore waits for it.
+    if (renderActive_ && !deferRestore_) (void)EndRender();
     currentSerial_ = tickSerial;
     currentGeneration_ = clockGeneration;
     for (auto& slot : slots_) {

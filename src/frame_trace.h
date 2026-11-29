@@ -38,6 +38,8 @@ void SwapBegin() noexcept;
 void SwapEnd(bool early) noexcept;
 // A present that ran on the render thread, recorded afterwards (QPC counts).
 void SwapAt(std::int64_t beginQpc, std::int64_t endQpc, bool early) noexcept;
+// The render end of a frame drawn on the render thread, recorded afterwards.
+void PendingRenderEnd(std::int64_t endQpc) noexcept;
 void SetSessionTick(std::uint64_t tick) noexcept;
 // The clock state of the frame about to be presented (the last one drawn).
 [[nodiscard]] bool PendingFrameClock(ClockInfo& clock) noexcept;

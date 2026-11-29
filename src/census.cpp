@@ -68,6 +68,18 @@ std::uintptr_t g_common = 0;
 bool g_enabled = false;
 bool g_glewDone = false;
 std::wstring g_outputPath;
+HANDLE g_stallFile = INVALID_HANDLE_VALUE;
+char g_stallLine[256];
+
+// The last calls per thread kind (main, other), for stall diagnostics.
+struct Recent {
+    std::uint32_t slot;
+    std::uint32_t phase;
+    std::int64_t qpc;
+};
+constexpr std::size_t kRecent = 256;
+std::array<std::array<Recent, kRecent>, 2> g_recent{};
+std::array<std::atomic<std::uint32_t>, 2> g_recentNext{};
 
 // Called by the common stub: counts and returns the original target.
 std::uintptr_t __cdecl Count(const std::uint32_t slot, const std::uintptr_t returnAddress) {
@@ -75,6 +87,14 @@ std::uintptr_t __cdecl Count(const std::uint32_t slot, const std::uintptr_t retu
     const bool main = mainThread == 0 || GetCurrentThreadId() == mainThread;
     const std::uint32_t phase = main ? g_phase.load(std::memory_order_relaxed) : 0U;
     g_counts[slot][phase * 2 + (main ? 0 : 1)].fetch_add(1, std::memory_order_relaxed);
+    {
+        const std::size_t kind = main ? 0 : 1;
+        const std::uint32_t at =
+            g_recentNext[kind].fetch_add(1, std::memory_order_relaxed) % kRecent;
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        g_recent[kind][at] = {slot, phase, now.QuadPart};
+    }
     const bool interesting = !main || (phase != static_cast<std::uint32_t>(Phase::render) &&
                                        phase != static_cast<std::uint32_t>(Phase::present));
     if (interesting) {
@@ -191,6 +211,9 @@ const char* LowLevelSlotName(const std::size_t slot) noexcept {
 bool Install(const HMODULE executable, const std::wstring& outputPath, std::wstring& error) {
     g_imageBase = reinterpret_cast<std::uintptr_t>(executable);
     g_outputPath = outputPath;
+    g_stallFile = CreateFileW((outputPath + L".stall.txt").c_str(), GENERIC_WRITE,
+                              FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
     if (!EmitCommon()) {
         error = L"Census: cannot allocate thunk memory";
         return false;
@@ -271,6 +294,38 @@ void SetPhase(const Phase phase) noexcept {
 
 Phase CurrentPhase() noexcept {
     return static_cast<Phase>(g_phase.load(std::memory_order_relaxed));
+}
+
+// Written without touching the heap: the stall may come with a damaged one.
+
+void StallWrite(const char* text) noexcept {
+    if (g_stallFile == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(g_stallFile, text, static_cast<DWORD>(std::strlen(text)), &written, nullptr);
+}
+
+void DumpRecent() noexcept {
+    if (!g_enabled) return;
+    LARGE_INTEGER frequency{};
+    LARGE_INTEGER now{};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    for (std::size_t kind = 0; kind < 2; ++kind) {
+        const std::uint32_t next = g_recentNext[kind].load(std::memory_order_relaxed);
+        StallWrite(kind == 0 ? "== last main-thread calls (oldest first)\r\n"
+                             : "== last other-thread calls (oldest first)\r\n");
+        const std::uint32_t count = next < kRecent ? next : static_cast<std::uint32_t>(kRecent);
+        for (std::uint32_t index = next - count; index != next; ++index) {
+            const Recent& recent = g_recent[kind][index % kRecent];
+            if (recent.slot >= g_slots.size()) continue;
+            std::snprintf(g_stallLine, sizeof(g_stallLine), "%s %s -%.3f ms\r\n",
+                          g_slots[recent.slot].name.c_str(), PhaseName(recent.phase),
+                          static_cast<double>(now.QuadPart - recent.qpc) * 1000.0 /
+                              static_cast<double>(frequency.QuadPart));
+            StallWrite(g_stallLine);
+        }
+    }
+    FlushFileBuffers(g_stallFile);
 }
 
 void Write() noexcept {

@@ -87,6 +87,7 @@ private:
         void* entity = nullptr;
         Matrix* world = nullptr;
         Matrix restore{};
+        Matrix written{};   // restored only if still there
     };
 
     struct HandObjectHistorySlot {

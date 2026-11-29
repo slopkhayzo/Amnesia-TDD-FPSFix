@@ -39,6 +39,7 @@ struct SessionSettings {
     unsigned int startupTimeoutSeconds = 180;
     unsigned int captureAtTick = 0;  // burst capture from this session tick (0: off)
     unsigned int captureFrames = 90;
+    unsigned int captureEveryTicks = 0; // 0: consecutive frames; else one frame per N ticks
 };
 
 struct Settings {
@@ -55,7 +56,40 @@ struct Settings {
     bool census = false;           // [Probe] Census: GL and GL-layer calls by phase
     bool renderThread = false;     // [RenderThread] Enabled
     unsigned int renderThreadStableFrames = 120;
+    // [RenderThread] FinishOnMove (diagnostic): glFinish on the game's context
+    // before it leaves a thread. It did not prevent the driver hang (a DXGI
+    // sent-message deadlock, see render_thread.cpp WaitFor).
+    bool renderThreadFinishOnMove = false;
+    // [RenderThread] PumpWhileWaiting: what the main thread (the window's thread)
+    // does with window messages while it waits for the render thread:
+    // 0 = nothing, 1 = messages sent by other threads, 2 = all (what
+    // SDL_PumpEvents does: input becomes SDL events for the game's next poll).
+    unsigned int renderThreadPumpWhileWaiting = 1;
+    // [RenderThread] HiddenUploadWindow: the main thread's upload context is
+    // current on a hidden 1x1 window of its own, not on the game window the
+    // render thread's context presents to.
+    bool renderThreadHiddenUploadWindow = true;
+    // [RenderThread] FreshQueriesAfterMove: an occlusion query begun for the
+    // first time since the context moved to another thread gets a new GL name.
+    // (Reading back a query last issued on the other thread can hang the
+    // NVIDIA driver in the first frame after the move.)
+    bool renderThreadFreshQueries = true;
+    // [RenderThread] MarshalMainGl: GL calls of the main thread run on the render
+    // thread instead of moving the context back (gl_marshal.h).
+    bool renderThreadMarshalMainGl = true;
+    // [RenderThread] MarshalGlu: GLU too (off only to reproduce swapped textures).
+    bool renderThreadMarshalGlu = true;
+    // [RenderThread] StressMoves (diagnostic): move the context back every N
+    // frames it spends on the render thread; 0 = off.
+    unsigned int renderThreadStressMoves = 0;
     bool asyncPresent = true;      // [RenderThread] AsyncPresent
+    bool overlap = false;          // [RenderThread] Overlap
+    // [RenderThread] OverlapWaitAtMessage (diagnostic bisect): the tick waits for the
+    // frame in flight at the start of updater message 4, 5 or 6; 0 = off.
+    unsigned int overlapWaitAtMessage = 0;
+    // [RenderThread] OverlapWaitAtRva (diagnostic bisect, build-specific): the tick
+    // waits for the frame in flight when it reaches this code address; 0 = off.
+    unsigned int overlapWaitAtRva = 0;
     SessionSettings session{};
     std::wstring overlayPath;
 };

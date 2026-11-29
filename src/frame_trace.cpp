@@ -233,6 +233,11 @@ void SwapAt(const std::int64_t beginQpc, const std::int64_t endQpc, const bool e
     FinishPending();
 }
 
+void PendingRenderEnd(const std::int64_t endQpc) noexcept {
+    if (!Enabled() || !g_pendingValid) return;
+    g_pending.renderEnd = endQpc;
+}
+
 void SetSessionTick(const std::uint64_t tick) noexcept {
     g_sessionTick = tick;
 }

@@ -1231,6 +1231,7 @@ BatchResult Runtime::BeginRender(const clock::Sample& clockSample) noexcept {
             continue;
         }
         history.restore = *world;
+        history.written = sampled.matrix;
         *world = sampled.matrix;
         history.overrideBuffer = world;
         history.overridden = true;
@@ -1417,7 +1418,11 @@ std::uint32_t Runtime::EndRender() noexcept {
             continue;
         }
         if (IsWritable(history.overrideBuffer, sizeof(Matrix))) {
-            *history.overrideBuffer = history.restore;
+            // With the render thread the next tick may already have set a
+            // new matrix: keep it, restore only what is still ours.
+            if (std::memcmp(history.overrideBuffer, &history.written, sizeof(Matrix)) == 0) {
+                *history.overrideBuffer = history.restore;
+            }
         } else {
             history.snapshots = {};
             history.snapshotCount = 0;

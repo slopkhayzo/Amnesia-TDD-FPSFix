@@ -149,8 +149,10 @@ bool ReadBoundedUnsigned(const std::wstring& path,
 
     errno = 0;
     wchar_t* end = nullptr;
-    const unsigned long parsed = std::wcstoul(normalized.c_str(), &end, 10);
-    if (errno == ERANGE || end == normalized.c_str() || *end != L'\0' ||
+    const bool hex = normalized.size() > 2 && normalized[0] == L'0' && normalized[1] == L'x';
+    const wchar_t* digits = normalized.c_str() + (hex ? 2 : 0);
+    const unsigned long parsed = std::wcstoul(digits, &end, hex ? 16 : 10);
+    if (errno == ERANGE || end == digits || *end != L'\0' ||
         parsed < minimum || parsed > maximum) {
         error = L"Out-of-range value for [" + std::wstring(section) + L"] " + key +
                 L" (expected " + std::to_wstring(minimum) + L".." +
@@ -202,7 +204,9 @@ bool ReadSession(const std::wstring& path, SessionSettings& session, std::wstrin
            ReadBoundedUnsigned(path, L"Session", L"CaptureAtTick", 0, 0, 10000000,
                                session.captureAtTick, error) &&
            ReadBoundedUnsigned(path, L"Session", L"CaptureFrames", 90, 1, 1000,
-                               session.captureFrames, error);
+                               session.captureFrames, error) &&
+           ReadBoundedUnsigned(path, L"Session", L"CaptureEveryTicks", 0, 0, 1000000,
+                               session.captureEveryTicks, error);
 }
 
 } // namespace
@@ -267,8 +271,27 @@ LoadResult Load(const std::wstring& path) {
                   result.error) ||
         !ReadBoundedUnsigned(path, L"RenderThread", L"StableFrames", 120, 1, 100000,
                              settings.renderThreadStableFrames, result.error) ||
+        !ReadBool(path, L"RenderThread", L"FinishOnMove", false,
+                  settings.renderThreadFinishOnMove, result.error) ||
+        !ReadBoundedUnsigned(path, L"RenderThread", L"PumpWhileWaiting", 1, 0, 2,
+                             settings.renderThreadPumpWhileWaiting, result.error) ||
+        !ReadBool(path, L"RenderThread", L"HiddenUploadWindow", true,
+                  settings.renderThreadHiddenUploadWindow, result.error) ||
+        !ReadBool(path, L"RenderThread", L"FreshQueriesAfterMove", true,
+                  settings.renderThreadFreshQueries, result.error) ||
+        !ReadBool(path, L"RenderThread", L"MarshalMainGl", true,
+                  settings.renderThreadMarshalMainGl, result.error) ||
+        !ReadBool(path, L"RenderThread", L"MarshalGlu", true,
+                  settings.renderThreadMarshalGlu, result.error) ||
+        !ReadBoundedUnsigned(path, L"RenderThread", L"StressMoves", 0, 0, 100000,
+                             settings.renderThreadStressMoves, result.error) ||
         !ReadBool(path, L"RenderThread", L"AsyncPresent", true, settings.asyncPresent,
                   result.error) ||
+        !ReadBool(path, L"RenderThread", L"Overlap", false, settings.overlap, result.error) ||
+        !ReadBoundedUnsigned(path, L"RenderThread", L"OverlapWaitAtMessage", 0, 0, 6,
+                             settings.overlapWaitAtMessage, result.error) ||
+        !ReadBoundedUnsigned(path, L"RenderThread", L"OverlapWaitAtRva", 0, 0, 0x10000000,
+                             settings.overlapWaitAtRva, result.error) ||
         !ReadSession(path, settings.session, result.error)) {
         return result;
     }

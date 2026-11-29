@@ -57,6 +57,9 @@ public:
                                           std::uint64_t tickSerial,
                                           float frameTime) noexcept;
     [[nodiscard]] BatchResult EndRender() noexcept;
+    // While a frame is in flight on the render thread, tick commits leave the
+    // palette restore to the end of that frame.
+    void SetDeferRestore(const bool defer) noexcept { deferRestore_ = defer; }
     void Reset() noexcept;
 
 private:
@@ -101,6 +104,7 @@ private:
     std::uint64_t currentSerial_ = 0;
     std::uint64_t currentGeneration_ = 0;
     bool renderActive_ = false;
+    bool deferRestore_ = false;
 };
 
 [[nodiscard]] const wchar_t* StageResultName(StageResult result) noexcept;

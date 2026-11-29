@@ -29,6 +29,7 @@ std::wstring g_directory;
 std::uint64_t g_startTick = 0;
 unsigned int g_frames = 0;
 unsigned int g_captured = 0;
+unsigned int g_everyTicks = 0; // 0: consecutive frames
 bool g_armed = false;
 HANDLE g_index = INVALID_HANDLE_VALUE;
 std::vector<std::uint8_t> g_pixels;
@@ -82,7 +83,8 @@ void Disarm(const wchar_t* why) {
 } // namespace
 
 bool Configure(const std::wstring& directory, const std::uint64_t startTick,
-               const unsigned int frames, std::wstring& error) {
+               const unsigned int frames, const unsigned int everyTicks,
+               std::wstring& error) {
     const HMODULE gl = GetModuleHandleW(L"opengl32.dll");
     const HMODULE sdl = GetModuleHandleW(L"SDL2.dll");
     if (gl == nullptr || sdl == nullptr) {
@@ -114,6 +116,7 @@ bool Configure(const std::wstring& directory, const std::uint64_t startTick,
     WriteAll(g_index, header, sizeof(header) - 1);
     g_startTick = startTick;
     g_frames = frames;
+    g_everyTicks = everyTicks;
     g_armed = true;
     return true;
 }
@@ -179,6 +182,8 @@ void BeforePresent(void* sdlWindow, const FrameInfo& info) noexcept {
 
     if (++g_captured >= g_frames) {
         Disarm(L"done");
+    } else if (g_everyTicks > 0) {
+        g_startTick = info.sessionTick + g_everyTicks;
     }
 }
 

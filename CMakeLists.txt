@@ -42,6 +42,9 @@ add_library(AmnesiaTddFpsFix MODULE
     src/image_trail_timing.cpp
     src/logger.cpp
     src/motion_trace.cpp
+    src/overlap.cpp
+    src/crash_report.cpp
+    src/gl_marshal.cpp
     src/mouse_preview_math.cpp
     src/particle_interpolation.cpp
     src/presentation_clock.cpp

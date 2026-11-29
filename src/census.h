@@ -39,5 +39,7 @@ void SetMainThread() noexcept;
 void SetPhase(Phase phase) noexcept;
 [[nodiscard]] Phase CurrentPhase() noexcept;
 void Write() noexcept;
+// Logs the last calls each thread made (for a stall).
+void DumpRecent() noexcept;
 
 } // namespace atdd::census

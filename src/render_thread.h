@@ -15,7 +15,9 @@
 namespace atdd::render_thread {
 
 [[nodiscard]] bool Configure(HMODULE executable, unsigned int stableFrames,
-                             std::wstring& error);
+                             std::wstring& error, bool finishOnMove = false,
+                             unsigned int stressMoves = 0, unsigned int pumpWhileWaiting = 1,
+                             bool hiddenUploadWindow = true, bool freshQueries = true);
 [[nodiscard]] bool Enabled() noexcept;
 
 // Main thread.
@@ -29,9 +31,17 @@ void Run(void (*fn)(void*), void* arg, bool fenceUploads) noexcept;
 // Posts fn(arg) to the render thread without waiting (one job in flight; the
 // next Run, Submit or WaitIdle waits for it). Inline when the main thread
 // owns the context. Returns true when it was posted.
-bool Submit(void (*fn)(void*), void* arg) noexcept;
+bool Submit(void (*fn)(void*), void* arg, bool fenceUploads = false) noexcept;
+// Called on the main thread before the context moves back to it.
+void SetBeforeMoveBack(void (*fn)() noexcept) noexcept;
+// Called (main thread) when the watchdog finds the render thread stalled.
+void SetOnStall(void (*fn)() noexcept) noexcept;
 // Waits until the render thread has finished its job (main thread).
 void WaitIdle() noexcept;
+// True while a posted job has not finished (any thread; diagnostics).
+[[nodiscard]] bool Busy() noexcept;
+// Scene frames since the context last moved, and moves so far (diagnostics).
+[[nodiscard]] unsigned int FramesSinceMove() noexcept;
 void Shutdown() noexcept;
 
 } // namespace atdd::render_thread

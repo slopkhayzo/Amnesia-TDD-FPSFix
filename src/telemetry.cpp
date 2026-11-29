@@ -4,6 +4,9 @@
 #include "enemy_pose_runtime.h"
 #include "frame_cadence.h"
 #include "census.h"
+#include "overlap.h"
+#include "crash_report.h"
+#include "gl_marshal.h"
 #include "render_thread.h"
 #include "frame_capture.h"
 #include "frame_trace.h"
@@ -428,6 +431,33 @@ bool g_skipNextSwap = false;
 bool g_inTickForPresent = false;
 std::uint32_t g_earlyPresents = 0;
 std::uint32_t g_skippedSwaps = 0;
+bool g_overlapEnabled = false;      // [RenderThread] Overlap installed
+bool g_overlapPresented = false;    // the frame's present is in its render job
+int g_overlapWaitAtMessage = 0;     // bisect: the tick waits for the frame at message N
+void FinishFrameOnMain() noexcept;  // waits for the frame in flight (below)
+
+// Bisect: a hook at any instruction boundary (OverlapWaitAtRva) that waits for
+// the frame in flight and resumes the instruction with every register intact.
+void* g_waitAtRvaTrampoline = nullptr;
+std::uint32_t g_waitAtRvaHits = 0;
+
+void __stdcall WaitAtRvaHit() noexcept {
+    ++g_waitAtRvaHits;
+    FinishFrameOnMain();
+}
+
+__declspec(naked) void WaitAtRvaStub() {
+    __asm {
+        pushfd
+        pushad
+        call WaitAtRvaHit
+        popad
+        popfd
+        jmp dword ptr [g_waitAtRvaTrampoline]
+    }
+}
+std::uint32_t g_overlapFrames = 0;
+std::uint32_t g_overlapRefusedEffects = 0;
 
 constexpr std::size_t kEngineLimitFpsOffset = 0x28;
 constexpr std::size_t kEngineLogicTimerOffset = 0x18;
@@ -1018,6 +1048,12 @@ void PaceFrameStart() noexcept {
 }
 
 void PresentEarly() noexcept {
+    if (g_overlapPresented) {
+        // Presented by its render job; skip the engine's deferred swap of it.
+        g_overlapPresented = false;
+        g_skipNextSwap = true;
+        return;
+    }
     if (!g_earlyPresentEnabled || g_swapWindow == nullptr || g_inTickForPresent ||
         g_originalSwapWindow == nullptr) {
         return;
@@ -1769,11 +1805,23 @@ void EngineRunBody(void* self);
 
 void __fastcall EngineRunDetour(void* self, void*) {
     census::SetMainThread();
+    crash_report::SetCurrentThread(0);
     render_thread::SetMainThread();
+    gl_marshal::SetMainThread();
+    overlap::SetMainThread();
     session::OnEngine(self);
     EngineRunBody(self);
+    FinishFrameOnMain();
     CompleteAsyncPresent();
     render_thread::Shutdown();
+    overlap::Report();
+    if (g_overlapEnabled) {
+        log::Write(log::Level::info,
+                   L"Overlapped frames: " + std::to_wstring(g_overlapFrames) + L"; " +
+                       std::to_wstring(g_overlapRefusedEffects) +
+                       L" frames drawn synchronously (effect renderer not known yet); " +
+                       std::to_wstring(g_waitAtRvaHits) + L" bisect waits.");
+    }
     census::Write();
     if (g_asyncPresentEnabled) {
         log::Write(log::Level::info, L"Asynchronous presents: " +
@@ -2226,6 +2274,14 @@ void __fastcall UpdaterRunMessageDetour(void* self, void*, const int message, co
     // Present pending native motion before that queue is built; applying it
     // later from cScene::Render leaves the stock main/pause cursor one fixed
     // update behind even though inventory-specific drawing can appear current.
+    if (g_overlapWaitAtMessage != 0 && message == g_overlapWaitAtMessage) {
+        FinishFrameOnMain(); // bisect: this part of the tick never runs beside a frame
+    }
+    if (message == 0 || message == 2) {
+        // OnPostBufferSwap clears and OnDraw refills the GUI queues the frame
+        // in flight draws.
+        FinishFrameOnMain();
+    }
     if (message == 2) { // eUpdateableMessage_OnDraw
         PaceFrameStart();
         CompleteAsyncPresent();
@@ -2289,8 +2345,11 @@ void __fastcall UpdaterRunMessageDetour(void* self, void*, const int message, co
             frame_trace::TickEnd();
             if (session::Active()) {
                 camera::Pose pose{};
-                const bool havePose = cameraCapturedThisTick &&
-                                      g_cameraRuntime.ReadLatestCompletedPose(pose);
+                // The pose read this tick, even when the interpolation history
+                // reset (hitches reset it; the session must not see that).
+                (void)cameraCapturedThisTick;
+                const bool havePose = g_cameraInterpolationEnabled &&
+                                      g_cameraRuntime.ReadCapturedPose(pose);
                 session::OnTickEnd(havePose ? &pose : nullptr);
             }
         }
@@ -2311,8 +2370,59 @@ void SceneRenderJob(void* arg) {
     g_originalSceneRender(args->scene, args->frameTime, args->flags);
 }
 
+// The interpolation layers' restores after a frame (the camera has its own).
+void EndRenderLayers() noexcept {
+    if (g_worldPoseInterpolationEnabled) {
+        RecordEnemyPoseBatch(g_enemyPoseRuntime.EndRender());
+    }
+    if (g_handsPoseInterpolationEnabled && !g_poseRuntime.EndRender()) {
+        g_poseRestoreFailures.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (g_worldInterpolationEnabled) {
+        g_worldModelRestoreFailed.fetch_add(g_worldRuntime.EndRender(), std::memory_order_relaxed);
+    }
+    if (g_handsInterpolationEnabled) {
+        g_handAttachmentRestoreFailures.fetch_add(g_handsRuntime.EndRender(),
+                                                  std::memory_order_relaxed);
+    }
+}
+
+// Overlapped frames (plan Phase 6): the render thread draws and presents the
+// frame while the main thread goes on with PostRender and the next ticks.
+struct OverlapJob {
+    SceneRenderArgs render{};
+    SwapArgs swap{};
+    std::int64_t renderEndQpc = 0;
+};
+OverlapJob g_overlapJob{};
+
+void OverlapRenderJob(void* arg) {
+    auto* job = static_cast<OverlapJob*>(arg);
+    g_originalSceneRender(job->render.scene, job->render.frameTime, job->render.flags);
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    job->renderEndQpc = now.QuadPart;
+    SwapJob(&job->swap);
+}
+
+// Main thread: waits for the frame in flight and does what follows it.
+void FinishFrameOnMain() noexcept {
+    if (!overlap::FrameInFlight()) return;
+    render_thread::WaitIdle();
+    overlap::SetFrameInFlight(false, nullptr);
+    g_enemyPoseRuntime.SetDeferRestore(false);
+    g_particlePresentationActive = false;
+    EndRenderLayers();
+    overlap::FlushDeferredMoves();
+    frame_trace::PendingRenderEnd(g_overlapJob.renderEndQpc);
+    frame_trace::SwapAt(g_overlapJob.swap.beginQpc, g_overlapJob.swap.endQpc, true);
+}
+
 void __fastcall SceneRenderDetour(void* self, void*, const float frameTime,
                                   const std::uint32_t flags) {
+    crash_report::Heartbeat();
+    FinishFrameOnMain();
+    gl_marshal::InstallGlew(); // once, after glewInit
     if (census::Enabled()) {
         census::OnFirstFrame();
         census::SetPhase(census::Phase::render);
@@ -2472,22 +2582,33 @@ void __fastcall SceneRenderDetour(void* self, void*, const float frameTime,
     g_particlePresentationAlpha =
         g_particlePresentationActive ? clockSample.alpha : 0.0;
     render_thread::BeforeFrame();
+    if (g_overlapEnabled && render_thread::OwnsContext() && g_earlyPresentEnabled &&
+        g_swapWindow != nullptr && cameraApplied && !overlap::SnapshotEffects()) {
+        ++g_overlapRefusedEffects;
+    } else if (g_overlapEnabled && render_thread::OwnsContext() && g_earlyPresentEnabled &&
+               g_swapWindow != nullptr && cameraApplied) {
+        void* camera = g_cameraRuntime.ActiveCamera();
+        (void)overlap::ComputeFrustum(camera);
+        if (!g_cameraRuntime.RestoreKeepingFrustum()) {
+            g_cameraRestoreFailures.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_overlapJob = OverlapJob{};
+        g_overlapJob.render = SceneRenderArgs{self, frameTime, flags};
+        g_overlapJob.swap.window = g_swapWindow;
+        g_overlapJob.swap.capture = BuildCaptureInfo(g_overlapJob.swap.info);
+        g_enemyPoseRuntime.SetDeferRestore(true);
+        overlap::SetFrameInFlight(true, camera);
+        g_overlapPresented = true;
+        render_thread::Submit(&OverlapRenderJob, &g_overlapJob, true);
+        ++g_overlapFrames;
+        census::SetPhase(census::Phase::other);
+        g_sceneRenders.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     SceneRenderArgs renderArgs{self, frameTime, flags};
     render_thread::Run(&SceneRenderJob, &renderArgs, true);
     g_particlePresentationActive = false;
-    if (g_worldPoseInterpolationEnabled) {
-        RecordEnemyPoseBatch(g_enemyPoseRuntime.EndRender());
-    }
-    if (g_handsPoseInterpolationEnabled && !g_poseRuntime.EndRender()) {
-        g_poseRestoreFailures.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (g_worldInterpolationEnabled) {
-        g_worldModelRestoreFailed.fetch_add(g_worldRuntime.EndRender(), std::memory_order_relaxed);
-    }
-    if (g_handsInterpolationEnabled) {
-        g_handAttachmentRestoreFailures.fetch_add(g_handsRuntime.EndRender(),
-                                                  std::memory_order_relaxed);
-    }
+    EndRenderLayers();
     if (cameraApplied && !g_cameraRuntime.Restore()) {
         g_cameraRestoreFailures.fetch_add(1, std::memory_order_relaxed);
         g_lastCameraResult.store(camera::FrameResult::applyFailed, std::memory_order_relaxed);
@@ -3304,18 +3425,31 @@ bool Initialize(const HMODULE executable, const Extensions& extensions,
         !frame_trace::Initialize(extensions.frameTracePath, g_qpcFrequency.QuadPart, error)) {
         return false;
     }
+    if (extensions.renderThread && extensions.renderThreadMarshalMainGl &&
+        !gl_marshal::Install(executable, extensions.renderThreadMarshalGlu, error)) {
+        return false;
+    }
+    if (extensions.renderThread && !extensions.crashReportPath.empty()) {
+        crash_report::Install(extensions.crashReportPath);
+    }
     if (extensions.census && !census::Install(executable, extensions.censusPath, error)) {
         return false;
     }
     if (extensions.renderThread &&
-        !render_thread::Configure(executable, extensions.renderThreadStableFrames, error)) {
+        !render_thread::Configure(executable, extensions.renderThreadStableFrames, error,
+                                  extensions.renderThreadFinishOnMove,
+                                  extensions.renderThreadStressMoves,
+                                  extensions.renderThreadPumpWhileWaiting,
+                                  extensions.renderThreadHiddenUploadWindow,
+                                  extensions.renderThreadFreshQueries)) {
         return false;
     }
     g_asyncPresentEnabled = extensions.renderThread && extensions.asyncPresent;
     if (sessionRequested && extensions.session.captureAtTick > 0 &&
         !frame_capture::Configure(extensions.session.outputDir + L"\\captures",
                                   extensions.session.captureAtTick,
-                                  extensions.session.captureFrames, error)) {
+                                  extensions.session.captureFrames,
+                                  extensions.session.captureEveryTicks, error)) {
         return false;
     }
 
@@ -3504,6 +3638,35 @@ bool Initialize(const HMODULE executable, const Extensions& extensions,
     if (sessionRequested && !session::QueueHooks(error)) {
         RollBackHooks(mapping);
         return false;
+    }
+    if (extensions.overlap && extensions.renderThread) {
+        if (!overlap::Install(executable, &FinishFrameOnMain, error)) {
+            RollBackHooks(mapping);
+            return false;
+        }
+        render_thread::SetBeforeMoveBack(&FinishFrameOnMain);
+        crash_report::SetExtra(&overlap::DescribeForCrash);
+        render_thread::SetOnStall([]() noexcept {
+            census::DumpRecent();
+            crash_report::ReportAllThreads("render thread stalled");
+        });
+        g_overlapEnabled = true;
+        g_overlapWaitAtMessage = static_cast<int>(extensions.overlapWaitAtMessage);
+        if (extensions.overlapWaitAtRva != 0) {
+            auto* const target = reinterpret_cast<std::uint8_t*>(executable) +
+                                 extensions.overlapWaitAtRva;
+            const MH_STATUS bisectStatus = MH_CreateHook(target, reinterpret_cast<void*>(&WaitAtRvaStub),
+                                                          &g_waitAtRvaTrampoline);
+            if (bisectStatus != MH_OK || MH_QueueEnableHook(target) != MH_OK) {
+                error = HookError(L"MH_CreateHook(OverlapWaitAtRva)", bisectStatus);
+                RollBackHooks(mapping);
+                return false;
+            }
+            wchar_t bisectText[96];
+            swprintf_s(bisectText, L"Overlap bisect: the tick waits for the frame at rva 0x%X.",
+                       extensions.overlapWaitAtRva);
+            log::Write(log::Level::info, bisectText);
+        }
     }
 
     g_cameraInterpolationEnabled = cameraInterpolationEnabled;

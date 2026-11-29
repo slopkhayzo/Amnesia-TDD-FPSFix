@@ -71,7 +71,8 @@ void ForEachDword(const Image& image, const std::uint32_t value, Fn&& fn) {
 
 } // namespace
 
-void* const* FindVtable(const HMODULE module, const char* className, std::wstring& error) {
+void* const* FindVtable(const HMODULE module, const char* className, std::wstring& error,
+                        const std::uint32_t subobjectOffset) {
     Image image{};
     if (!Describe(module, image)) {
         error = L"RTTI: invalid module";
@@ -106,14 +107,15 @@ void* const* FindVtable(const HMODULE module, const char* className, std::wstrin
         if (at < 12) return;
         std::uint32_t header[3]{};
         std::memcpy(header, image.base + at - 12, sizeof(header));
-        if (header[0] == 0 && header[1] == 0) {
+        if (header[0] == 0 && header[1] == subobjectOffset) {
             locator = static_cast<std::uint32_t>(
                 reinterpret_cast<std::uintptr_t>(image.base) + at - 12);
             ++locators;
         }
     });
     if (locators != 1) {
-        error = L"RTTI: expected one primary object locator, found " +
+        error = L"RTTI: expected one object locator at offset " +
+                std::to_wstring(subobjectOffset) + L", found " +
                 std::to_wstring(locators);
         return nullptr;
     }
@@ -124,7 +126,16 @@ void* const* FindVtable(const HMODULE module, const char* className, std::wstrin
         if (at + 8 > image.size) return;
         std::uint32_t first = 0;
         std::memcpy(&first, image.base + at + 4, 4);
-        if (first >= image.textBegin && first < image.textEnd) {
+        // The first slot may already be redirected to a plugin thunk.
+        MEMORY_BASIC_INFORMATION target{};
+        const bool executable =
+            (first >= image.textBegin && first < image.textEnd) ||
+            (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(first)),
+                          &target, sizeof(target)) == sizeof(target) &&
+             target.State == MEM_COMMIT &&
+             (target.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                PAGE_EXECUTE_WRITECOPY)) != 0);
+        if (executable) {
             vtable = reinterpret_cast<void* const*>(image.base + at + 4);
             ++vtables;
         }

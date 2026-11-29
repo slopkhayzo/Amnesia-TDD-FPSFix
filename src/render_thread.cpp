@@ -1,6 +1,8 @@
 #include "render_thread.h"
 
 #include "census.h"
+#include "crash_report.h"
+#include "gl_marshal.h"
 #include "logger.h"
 #include "rtti.h"
 
@@ -17,6 +19,13 @@ namespace {
 
 using SdlGlMakeCurrent = int(__cdecl*)(void* window, void* context);
 using SdlGlCreateContext = void*(__cdecl*)(void* window);
+using SdlCreateWindow = void*(__cdecl*)(const char* title, int x, int y, int w, int h,
+                                        std::uint32_t flags);
+using SdlDestroyWindow = void(__cdecl*)(void* window);
+SdlCreateWindow g_createWindow = nullptr;
+SdlDestroyWindow g_destroyWindow = nullptr;
+bool g_hiddenUploadWindow = true;
+void* g_uploadWindow = nullptr; // the upload context's own drawable (or the game window)
 using SdlGlDeleteContext = void(__cdecl*)(void* context);
 using SdlGlSetAttribute = int(__cdecl*)(int attribute, int value);
 using SdlGlGetCurrentContext = void*(__cdecl*)();
@@ -24,12 +33,14 @@ using SdlGlGetCurrentWindow = void*(__cdecl*)();
 using SdlGetError = const char*(__cdecl*)();
 using GlVoid = void(__stdcall*)();
 using GlFenceSync = void*(__stdcall*)(unsigned int condition, unsigned int flags);
-using GlWaitSync = void(__stdcall*)(void* sync, unsigned int flags, unsigned long long timeout);
 using GlDeleteSync = void(__stdcall*)(void* sync);
+using GlClientWaitSync = unsigned int(__stdcall*)(void* sync, unsigned int flags,
+                                                  unsigned long long timeout);
+constexpr unsigned int kGlAlreadySignaled = 0x911A;
+constexpr unsigned int kGlConditionSatisfied = 0x911C;
 
 constexpr int kSdlGlShareWithCurrentContext = 22;
 constexpr unsigned int kGlSyncGpuCommandsComplete = 0x9117;
-constexpr unsigned long long kGlTimeoutIgnored = 0xFFFFFFFFFFFFFFFFULL;
 constexpr std::size_t kSlots = 99;
 constexpr std::size_t kThunkSize = 10;
 
@@ -57,11 +68,83 @@ GlVoid g_glFlush = nullptr;
 void** g_glewFenceSync = nullptr;   // GLEW variables: read after glewInit
 void** g_glewWaitSync = nullptr;
 void** g_glewDeleteSync = nullptr;
+void** g_glewClientWaitSync = nullptr;
+std::uint32_t g_fenceTimeouts = 0;
 
 bool g_enabled = false;
 bool g_failed = false;
 unsigned int g_stableFrames = 120;
 DWORD g_mainThread = 0;
+unsigned int g_framesSinceMove = 0; // scene frames since the context last moved
+
+// Occlusion queries across context moves: each move bumps the generation; a
+// query begun under a newer generation than it last saw gets a new GL name on
+// the current thread first (cOcclusionQueryOGL::Begin, vftable slot 1).
+std::atomic<std::uint32_t> g_moveGeneration{1};
+using QueryBeginFn = void(__thiscall*)(void* query);
+using GlGenDeleteQueries = void(__stdcall*)(int count, unsigned int* names);
+QueryBeginFn g_originalQueryBegin = nullptr;
+void** g_glewGenQueries = nullptr;
+void** g_glewDeleteQueries = nullptr;
+std::size_t g_queryIdOffset = 0;
+std::uint32_t g_queriesRenamed = 0;
+struct QuerySeen {
+    void* query;
+    std::uint32_t generation;
+};
+constexpr std::size_t kQueryTable = 8192; // power of two
+QuerySeen g_querySeen[kQueryTable];
+
+void __fastcall QueryBeginDetour(void* query, void*) {
+    const std::uint32_t generation = g_moveGeneration.load(std::memory_order_relaxed);
+    std::size_t index = (reinterpret_cast<std::uintptr_t>(query) >> 4) & (kQueryTable - 1);
+    for (std::size_t probe = 0; probe < 64; ++probe, index = (index + 1) & (kQueryTable - 1)) {
+        QuerySeen& seen = g_querySeen[index];
+        if (seen.query != query && seen.query != nullptr) continue;
+        if (seen.query == nullptr) {
+            // First sight: a query made before this move-tracking began is
+            // treated as current only at generation 1 (never moved yet).
+            seen.query = query;
+            seen.generation = 1;
+        }
+        if (seen.generation != generation) {
+            auto* name = reinterpret_cast<unsigned int*>(static_cast<std::uint8_t*>(query) +
+                                                         g_queryIdOffset);
+            reinterpret_cast<GlGenDeleteQueries>(*g_glewDeleteQueries)(1, name);
+            reinterpret_cast<GlGenDeleteQueries>(*g_glewGenQueries)(1, name);
+            seen.generation = generation;
+            ++g_queriesRenamed;
+        }
+        break;
+    }
+    g_originalQueryBegin(query);
+}
+
+bool InstallQueryRename(const HMODULE executable, std::wstring& error) {
+    void* const* vtable = rtti::FindVtable(executable, "cOcclusionQueryOGL@hpl", error);
+    if (vtable == nullptr) return false;
+    // Begin: mov esi,ecx; mov eax,[esi+id]; ...; push GL_SAMPLES_PASSED (0x8914)
+    const auto* code = static_cast<const std::uint8_t*>(vtable[1]);
+    static const std::uint8_t kSamplesPassed[] = {0x68, 0x14, 0x89, 0x00, 0x00};
+    bool samples = false;
+    for (std::size_t at = 0; at + 5 <= 0x20; ++at) {
+        if (std::memcmp(code + at, kSamplesPassed, 5) == 0) samples = true;
+        if (code[at] == 0x8B && code[at + 1] == 0x46 && g_queryIdOffset == 0) {
+            g_queryIdOffset = code[at + 2];
+        }
+    }
+    if (!samples || g_queryIdOffset == 0) {
+        error = L"cOcclusionQueryOGL::Begin not recognized";
+        return false;
+    }
+    auto** entry = const_cast<void**>(vtable + 1);
+    DWORD old = 0;
+    if (!VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &old)) return false;
+    g_originalQueryBegin = reinterpret_cast<QueryBeginFn>(
+        InterlockedExchangePointer(entry, reinterpret_cast<void*>(&QueryBeginDetour)));
+    VirtualProtect(entry, sizeof(void*), old, &old);
+    return true;
+}
 std::atomic<bool> g_renderOwns{false};
 void* g_window = nullptr;
 void* g_gameContext = nullptr;
@@ -93,6 +176,7 @@ std::uint8_t* g_code = nullptr;
 std::atomic<std::uint32_t> g_stage{0}; // 0 idle, 1 waiting for the upload fence, 2 job
 std::atomic<void (*)(void*)> g_stageJob{nullptr};
 bool g_watchdogLogged = false;
+void (*g_onStall)() noexcept = nullptr;
 
 void LogStall() noexcept;
 
@@ -102,9 +186,38 @@ std::int64_t Now() noexcept {
     return value.QuadPart;
 }
 
+// Signalled (auto-reset) after every finished job, so the main thread can wait
+// for a job and for messages sent to its windows at once.
+HANDLE g_doneEvent = nullptr;
+std::uint32_t g_sentMessageWakes = 0;
+
+// Runs messages other threads sent to this thread's windows (SendMessage);
+// posted messages and input stay queued for the game's own event loop.
+unsigned int g_pumpWhileWaiting = 1;
+std::uint32_t g_postedMessagesPumped = 0;
+
+void ServiceSentMessages() noexcept {
+    MSG message;
+    if (g_pumpWhileWaiting >= 2) {
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            ++g_postedMessagesPumped;
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        return;
+    }
+    PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+}
+
 void WaitFor(std::atomic<std::uint32_t>& value, const std::uint32_t target) noexcept {
     const std::int64_t start = Now();
     const std::int64_t until = start + g_spinCounts;
+    // The game window belongs to the main thread. With OpenGL presented through
+    // a DXGI swap chain, the driver may SendMessage to it during a present the
+    // render thread makes; a main thread that only waits would deadlock that
+    // present, the render thread's next query read, and itself.
+    const bool windowThread = GetCurrentThreadId() == g_mainThread && g_doneEvent != nullptr &&
+                              g_pumpWhileWaiting != 0;
     while (value.load(std::memory_order_acquire) != target) {
         if (!g_watchdogLogged && Now() - start > g_spinCounts * 60000) { // 3 s
             g_watchdogLogged = true;
@@ -115,7 +228,20 @@ void WaitFor(std::atomic<std::uint32_t>& value, const std::uint32_t target) noex
             continue;
         }
         std::uint32_t seen = value.load(std::memory_order_acquire);
-        if (seen != target) {
+        if (seen == target) break;
+        if (windowThread) {
+            ServiceSentMessages();
+            if (value.load(std::memory_order_acquire) == target) break;
+            const DWORD woke =
+                MsgWaitForMultipleObjectsEx(1, &g_doneEvent, 100,
+                                            g_pumpWhileWaiting >= 2 ? QS_ALLINPUT
+                                                                    : QS_SENDMESSAGE,
+                                            MWMO_INPUTAVAILABLE);
+            if (woke == WAIT_OBJECT_0 + 1) {
+                ++g_sentMessageWakes;
+                ServiceSentMessages();
+            }
+        } else {
             WaitOnAddress(&value, &seen, sizeof(seen), 100);
         }
     }
@@ -138,12 +264,25 @@ DWORD WINAPI Loop(void*) {
         if (g_stop.load(std::memory_order_acquire)) {
             g_done.store(seen, std::memory_order_release);
             WakeByAddressAll(&g_done);
+            if (g_doneEvent != nullptr) SetEvent(g_doneEvent);
             return 0;
         }
         g_stageJob.store(g_jobFn, std::memory_order_relaxed);
-        if (g_jobFence != nullptr && g_glewWaitSync != nullptr && *g_glewWaitSync != nullptr) {
+        if (g_jobFence != nullptr && *g_glewClientWaitSync != nullptr) {
+            // Wait on the CPU for the main thread's uploads, in 1 ms slices and
+            // at most 100 ms: a fence that never signals must not stall the GPU
+            // (a server-side glWaitSync would, and every later query read with it).
             g_stage.store(1, std::memory_order_relaxed);
-            reinterpret_cast<GlWaitSync>(*g_glewWaitSync)(g_jobFence, 0, kGlTimeoutIgnored);
+            const auto wait = reinterpret_cast<GlClientWaitSync>(*g_glewClientWaitSync);
+            bool signaled = false;
+            for (int slice = 0; slice < 100 && !signaled; ++slice) {
+                const unsigned int status = wait(g_jobFence, 0, 1'000'000ULL);
+                signaled = status == kGlAlreadySignaled || status == kGlConditionSatisfied;
+            }
+            if (!signaled && g_fenceTimeouts++ < 3) {
+                log::Write(log::Level::warning,
+                           L"Render thread: the upload fence did not signal within 100 ms.");
+            }
             reinterpret_cast<GlDeleteSync>(*g_glewDeleteSync)(g_jobFence);
         }
         g_stage.store(2, std::memory_order_relaxed);
@@ -151,6 +290,7 @@ DWORD WINAPI Loop(void*) {
         g_stage.store(0, std::memory_order_relaxed);
         g_done.store(seen, std::memory_order_release);
         WakeByAddressAll(&g_done);
+        if (g_doneEvent != nullptr) SetEvent(g_doneEvent);
     }
 }
 
@@ -182,8 +322,15 @@ struct ContextJob {
     int result = 0;
 };
 
+bool g_finishOnMove = false;
+unsigned int g_stressMoves = 0;
+unsigned int g_ownedFrames = 0;
+
 void MakeCurrentJob(void* arg) {
     auto* job = static_cast<ContextJob*>(arg);
+    // Leaving this thread: everything the context was given here is done on
+    // the GPU first (queries included).
+    if (job->context == nullptr && g_finishOnMove) g_glFinish();
     job->result = g_makeCurrent(g_window, job->context);
 }
 
@@ -254,6 +401,7 @@ void LogStall() noexcept {
     }
     ResumeThread(g_thread);
     log::Write(log::Level::error, L"Render thread stack: " + frames);
+    if (g_onStall != nullptr) g_onStall();
 }
 
 void Disable(const std::wstring& why) {
@@ -261,8 +409,11 @@ void Disable(const std::wstring& why) {
     log::Write(log::Level::error, L"Render thread disabled: " + why);
 }
 
+void (*g_beforeMoveBack)() noexcept = nullptr;
+
 void MoveBack(const std::size_t slot) noexcept {
     if (!g_renderOwns.load(std::memory_order_relaxed)) return;
+    if (g_beforeMoveBack != nullptr) g_beforeMoveBack();
     g_glFinish(); // the upload context's work is complete before the game context returns
     ContextJob release{nullptr};
     Post(&MakeCurrentJob, &release, nullptr);
@@ -271,22 +422,65 @@ void MoveBack(const std::size_t slot) noexcept {
     }
     g_renderOwns.store(false, std::memory_order_release);
     g_cleanFrames = 0;
+    g_framesSinceMove = 0;
     ++g_movesBack;
+    g_moveGeneration.fetch_add(1, std::memory_order_relaxed);
     if (slot < kSlots) {
         if (g_fallbacks[slot]++ < 3) {
             const char* name = census::LowLevelSlotName(slot);
+            // Who asked: return-address candidates in the game on this stack.
+            std::wstring callers;
+            const auto exe = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+            MEMORY_BASIC_INFORMATION image{};
+            VirtualQuery(reinterpret_cast<const void*>(exe + 0x1000), &image, sizeof(image));
+            const std::uintptr_t textEnd = exe + 0x1000 + image.RegionSize;
+            std::uintptr_t at = reinterpret_cast<std::uintptr_t>(&callers);
+            for (unsigned int found = 0; found < 16 && at < reinterpret_cast<std::uintptr_t>(&callers) + 0x3000; at += 4) {
+                const std::uintptr_t value = *reinterpret_cast<const std::uintptr_t*>(at);
+                if (value > exe + 0x1000 && value < textEnd) {
+                    wchar_t item[16];
+                    swprintf_s(item, L" 0x%IX", value - exe);
+                    callers += item;
+                    ++found;
+                }
+            }
             log::Write(log::Level::info,
                        L"Render thread: context back on the main thread for GL-layer slot " +
                            std::to_wstring(slot) + L" (" +
-                           std::wstring(name, name + std::strlen(name)) + L")");
+                           std::wstring(name, name + std::strlen(name)) + L"); game stack:" +
+                           callers);
         }
+    }
+}
+
+std::uint32_t g_episodeLogs[kSlots] = {};
+
+// Instead of moving the context back: the main thread's GL calls run on the
+// render thread from here until the next scene frame (gl_marshal.h).
+void StartMarshalEpisode(const std::size_t slot) noexcept {
+    if (gl_marshal::Active()) return;
+    if (g_beforeMoveBack != nullptr) g_beforeMoveBack(); // the frame in flight is done
+    WaitPrevious();
+    gl_marshal::Enter();
+    if (slot < kSlots && g_episodeLogs[slot]++ < 3) {
+        const char* name = census::LowLevelSlotName(slot);
+        log::Write(log::Level::info,
+                   L"Render thread: main-thread GL calls run on the render thread from "
+                   L"GL-layer slot " + std::to_wstring(slot) + L" (" +
+                       std::wstring(name, name + std::strlen(name)) + L")");
     }
 }
 
 std::uintptr_t __cdecl Guard(const std::uint32_t slot, std::uintptr_t) {
     if (GetCurrentThreadId() == g_mainThread && !g_allowed[slot]) {
         if (g_renderOwns.load(std::memory_order_relaxed)) {
-            if (!g_mainInHandover) MoveBack(slot);
+            if (!g_mainInHandover) {
+                if (gl_marshal::Installed()) {
+                    StartMarshalEpisode(slot);
+                } else {
+                    MoveBack(slot);
+                }
+            }
         } else if (!g_mainInHandover) {
             g_dirty = true;
         }
@@ -341,6 +535,8 @@ bool InstallGuards(const HMODULE executable, std::wstring& error) {
 }
 
 void MoveOut() noexcept {
+    // Leaving the main thread: its work in the game's context is done first.
+    if (g_finishOnMove) g_glFinish();
     if (g_uploadContext == nullptr) {
         g_gameContext = g_getCurrentContext();
         g_window = g_getCurrentWindow();
@@ -348,8 +544,20 @@ void MoveOut() noexcept {
             Disable(L"no current GL context at the first frame");
             return;
         }
+        g_uploadWindow = g_window;
+        if (g_hiddenUploadWindow && g_createWindow != nullptr) {
+            // SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN: same GL attributes, so the
+            // pixel formats match and the contexts can share.
+            if (void* hidden = g_createWindow("AmnesiaTDD.FPSFix upload", 0, 0, 1, 1, 0x2 | 0x8)) {
+                g_uploadWindow = hidden;
+            } else {
+                log::Write(log::Level::warning,
+                           L"Render thread: no hidden window for the upload context; using the "
+                           L"game window.");
+            }
+        }
         g_setAttribute(kSdlGlShareWithCurrentContext, 1);
-        g_uploadContext = g_createContext(g_window); // also made current here
+        g_uploadContext = g_createContext(g_uploadWindow); // also made current here
         g_setAttribute(kSdlGlShareWithCurrentContext, 0);
         if (g_uploadContext == nullptr) {
             const char* sdl = g_getError();
@@ -358,17 +566,19 @@ void MoveOut() noexcept {
             g_makeCurrent(g_window, g_gameContext);
             return;
         }
+        if (g_doneEvent == nullptr) g_doneEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         g_thread = CreateThread(nullptr, 0, &Loop, nullptr, 0, nullptr);
         if (g_thread == nullptr) {
             Disable(L"cannot start the render thread");
             g_makeCurrent(g_window, g_gameContext);
             return;
         }
+        crash_report::SetThread(1, g_thread);
         SetThreadPriority(g_thread, GetThreadPriority(GetCurrentThread()));
         SetThreadDescription(g_thread, L"AmnesiaTDD.FPSFix render");
         log::Write(log::Level::info,
                    L"Render thread: started; the main thread uses a shared upload context.");
-    } else if (g_makeCurrent(g_window, g_uploadContext) != 0) {
+    } else if (g_makeCurrent(g_uploadWindow, g_uploadContext) != 0) {
         Disable(L"the upload context could not be made current");
         g_makeCurrent(g_window, g_gameContext);
         return;
@@ -381,7 +591,9 @@ void MoveOut() noexcept {
         return;
     }
     g_renderOwns.store(true, std::memory_order_release);
+    g_framesSinceMove = 0;
     ++g_movesOut;
+    g_moveGeneration.fetch_add(1, std::memory_order_relaxed);
     if (g_movesOut <= 3) {
         log::Write(log::Level::info, L"Render thread: the game's context is on the render thread.");
     }
@@ -390,7 +602,13 @@ void MoveOut() noexcept {
 } // namespace
 
 bool Configure(const HMODULE executable, const unsigned int stableFrames,
-               std::wstring& error) {
+               std::wstring& error, const bool finishOnMove, const unsigned int stressMoves,
+               const unsigned int pumpWhileWaiting, const bool hiddenUploadWindow,
+               const bool freshQueries) {
+    g_hiddenUploadWindow = hiddenUploadWindow;
+    g_pumpWhileWaiting = pumpWhileWaiting;
+    g_finishOnMove = finishOnMove;
+    g_stressMoves = stressMoves;
     const HMODULE sdl = GetModuleHandleW(L"SDL2.dll");
     const HMODULE gl = GetModuleHandleW(L"opengl32.dll");
     const HMODULE glew = GetModuleHandleW(L"glew32.dll");
@@ -403,6 +621,8 @@ bool Configure(const HMODULE executable, const unsigned int stableFrames,
         reinterpret_cast<SdlGlCreateContext>(GetProcAddress(sdl, "SDL_GL_CreateContext"));
     g_deleteContext =
         reinterpret_cast<SdlGlDeleteContext>(GetProcAddress(sdl, "SDL_GL_DeleteContext"));
+    g_createWindow = reinterpret_cast<SdlCreateWindow>(GetProcAddress(sdl, "SDL_CreateWindow"));
+    g_destroyWindow = reinterpret_cast<SdlDestroyWindow>(GetProcAddress(sdl, "SDL_DestroyWindow"));
     g_setAttribute = reinterpret_cast<SdlGlSetAttribute>(GetProcAddress(sdl, "SDL_GL_SetAttribute"));
     g_getCurrentContext =
         reinterpret_cast<SdlGlGetCurrentContext>(GetProcAddress(sdl, "SDL_GL_GetCurrentContext"));
@@ -414,17 +634,32 @@ bool Configure(const HMODULE executable, const unsigned int stableFrames,
     g_glewFenceSync = reinterpret_cast<void**>(GetProcAddress(glew, "__glewFenceSync"));
     g_glewWaitSync = reinterpret_cast<void**>(GetProcAddress(glew, "__glewWaitSync"));
     g_glewDeleteSync = reinterpret_cast<void**>(GetProcAddress(glew, "__glewDeleteSync"));
+    g_glewClientWaitSync =
+        reinterpret_cast<void**>(GetProcAddress(glew, "__glewClientWaitSync"));
     if (g_makeCurrent == nullptr || g_createContext == nullptr || g_deleteContext == nullptr ||
         g_setAttribute == nullptr || g_getCurrentContext == nullptr ||
         g_getCurrentWindow == nullptr || g_getError == nullptr || g_glFinish == nullptr ||
         g_glFlush == nullptr || g_glewFenceSync == nullptr || g_glewWaitSync == nullptr ||
-        g_glewDeleteSync == nullptr) {
+        g_glewDeleteSync == nullptr || g_glewClientWaitSync == nullptr) {
         error = L"Render thread: an SDL, GL or GLEW entry point is missing";
         return false;
     }
     if (!InstallGuards(executable, error)) {
         error = L"Render thread: " + error;
         return false;
+    }
+    gl_marshal::SetRunner([](void (*fn)(void*), void* arg) { Run(fn, arg, false); });
+    if (freshQueries) {
+        g_glewGenQueries = reinterpret_cast<void**>(GetProcAddress(glew, "__glewGenQueriesARB"));
+        g_glewDeleteQueries =
+            reinterpret_cast<void**>(GetProcAddress(glew, "__glewDeleteQueriesARB"));
+        std::wstring queryError;
+        if (g_glewGenQueries == nullptr || g_glewDeleteQueries == nullptr ||
+            !InstallQueryRename(executable, queryError)) {
+            log::Write(log::Level::warning,
+                       L"Render thread: occlusion queries keep their names across moves (" +
+                           queryError + L")");
+        }
     }
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
@@ -443,7 +678,16 @@ void SetMainThread() noexcept {
 }
 
 void BeforeFrame() noexcept {
-    if (!Enabled() || g_renderOwns.load(std::memory_order_relaxed)) return;
+    if (!Enabled()) return;
+    gl_marshal::Leave(); // a scene frame ends a main-thread GL episode
+    ++g_framesSinceMove;
+    if (g_renderOwns.load(std::memory_order_relaxed)) {
+        if (g_stressMoves != 0 && ++g_ownedFrames >= g_stressMoves) {
+            g_ownedFrames = 0;
+            MoveBack(kSlots); // diagnostic: StressMoves
+        }
+        return;
+    }
     if (g_dirty) {
         g_cleanFrames = 0;
         g_dirty = false;
@@ -476,16 +720,38 @@ void Run(void (*fn)(void*), void* arg, const bool fenceUploads) noexcept {
     ++g_handovers;
 }
 
-bool Submit(void (*fn)(void*), void* arg) noexcept {
+bool Submit(void (*fn)(void*), void* arg, const bool fenceUploads) noexcept {
     if (!OwnsContext() || GetCurrentThreadId() != g_mainThread) {
         g_mainInHandover = true;
         fn(arg);
         g_mainInHandover = false;
         return false;
     }
-    Post(fn, arg, nullptr, false);
+    WaitPrevious();
+    void* fence = nullptr;
+    if (fenceUploads && *g_glewFenceSync != nullptr) {
+        fence = reinterpret_cast<GlFenceSync>(*g_glewFenceSync)(kGlSyncGpuCommandsComplete, 0);
+        g_glFlush();
+    }
+    Post(fn, arg, fence, false);
     ++g_asyncJobs;
     return true;
+}
+
+void SetOnStall(void (*fn)() noexcept) noexcept {
+    g_onStall = fn;
+}
+
+void SetBeforeMoveBack(void (*fn)() noexcept) noexcept {
+    g_beforeMoveBack = fn;
+}
+
+unsigned int FramesSinceMove() noexcept {
+    return g_framesSinceMove;
+}
+
+bool Busy() noexcept {
+    return g_done.load(std::memory_order_acquire) != g_posted.load(std::memory_order_acquire);
 }
 
 void WaitIdle() noexcept {
@@ -513,6 +779,10 @@ void Shutdown() noexcept {
         g_deleteContext(g_uploadContext);
         g_uploadContext = nullptr;
     }
+    if (g_uploadWindow != nullptr && g_uploadWindow != g_window && g_destroyWindow != nullptr) {
+        g_destroyWindow(g_uploadWindow);
+    }
+    g_uploadWindow = nullptr;
     std::wstring slots;
     for (std::size_t slot = 0; slot < kSlots; ++slot) {
         if (g_fallbacks[slot] == 0) continue;
@@ -524,8 +794,19 @@ void Shutdown() noexcept {
                L"Render thread: " + std::to_wstring(g_handovers) + L" handovers, " +
                    std::to_wstring(g_asyncJobs) + L" asynchronous presents, " +
                    std::to_wstring(g_movesOut) + L" moves to the render thread, " +
-                   std::to_wstring(g_movesBack) + L" back" +
+                   std::to_wstring(g_fenceTimeouts) + L" upload fence timeouts, " +
+                   std::to_wstring(g_sentMessageWakes) + L" waits woken by messages, " +
+                   std::to_wstring(g_postedMessagesPumped) + L" messages pumped while waiting, " +
+                   std::to_wstring(g_movesBack) + L" back, " +
+                   std::to_wstring(g_queriesRenamed) + L" occlusion queries renamed after moves, " +
+                   std::to_wstring(gl_marshal::MarshaledCalls()) + L" main-thread GL calls run here in " +
+                   std::to_wstring(gl_marshal::Episodes()) + L" episodes" +
                    (slots.empty() ? std::wstring(L".") : L"; fallbacks by slot:" + slots));
+    if (gl_marshal::Installed()) {
+        log::Write(log::Level::info,
+                   L"GL marshal: main-thread calls during episodes by function:" +
+                       gl_marshal::Summary());
+    }
 }
 
 } // namespace atdd::render_thread
