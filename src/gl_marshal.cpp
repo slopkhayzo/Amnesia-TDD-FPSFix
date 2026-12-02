@@ -15,6 +15,7 @@ constexpr std::size_t kArgBytes = 128; // copied for every call (GL takes at mos
 
 // Read by the generated code.
 volatile std::uint8_t g_active = 0;
+volatile char g_mainCalled = 0; // the main thread called GL (outside episodes) since taken
 DWORD g_mainThread = 0;
 std::uintptr_t g_targets[kMaxEntries];
 // Diagnostics: name, calls from the main thread during episodes / outside
@@ -87,6 +88,7 @@ std::uint32_t __cdecl Marshal(const std::uint32_t entry, const void* args) {
     Call call{g_targets[entry], args, 0, 0};
     const bool episode = g_active != 0;
     ++(episode ? g_inEpisode : g_outside)[entry];
+    if (!episode || g_direct[entry]) g_mainCalled = 1; // runs here, on the upload context
     if (episode && !g_direct[entry] && g_run != nullptr) {
         g_run(&CallJob, &call);
         ++g_marshaled;
@@ -117,7 +119,16 @@ bool EmitCommon() {
                                                                 // cmp byte [g_active], 0
     std::uint8_t* jneSlow = at;
     put({0x75, 0x00});                                          // jne slow
+    // fast path: a main-thread call goes to the upload context; note it
+    put({0x64, 0x8B, 0x0D}); put32(0x24);                       // mov ecx, fs:[0x24]
+    put({0x3B, 0x0D}); put32(reinterpret_cast<std::uint32_t>(&g_mainThread));
+                                                                // cmp ecx, [g_mainThread]
+    std::uint8_t* jneDirect = at;
+    put({0x75, 0x00});                                          // jne direct
+    put({0xC6, 0x05}); put32(reinterpret_cast<std::uint32_t>(&g_mainCalled)); put({0x01});
+                                                                // mov byte [g_mainCalled], 1
     std::uint8_t* direct = at;
+    jneDirect[1] = static_cast<std::uint8_t>(direct - (jneDirect + 2));
     put({0xFF, 0x24, 0x85}); put32(reinterpret_cast<std::uint32_t>(g_targets));
                                                                 // jmp [g_targets + eax*4]
     std::uint8_t* slow = at;
@@ -292,6 +303,11 @@ void Leave() noexcept {
 
 bool Active() noexcept {
     return g_active != 0;
+}
+
+bool TakeMainCalledGl() noexcept {
+    if (!g_installed) return true; // unknown: assume it did
+    return InterlockedExchange8(&g_mainCalled, 0) != 0;
 }
 
 std::uint32_t MarshaledCalls() noexcept {

@@ -283,6 +283,8 @@ LoadResult Load(const std::wstring& path) {
                   settings.renderThreadMarshalMainGl, result.error) ||
         !ReadBool(path, L"RenderThread", L"MarshalGlu", true,
                   settings.renderThreadMarshalGlu, result.error) ||
+        !ReadBoundedUnsigned(path, L"RenderThread", L"UploadSync", 2, 0, 2,
+                             settings.renderThreadUploadSync, result.error) ||
         !ReadBoundedUnsigned(path, L"RenderThread", L"StressMoves", 0, 0, 100000,
                              settings.renderThreadStressMoves, result.error) ||
         !ReadBool(path, L"RenderThread", L"AsyncPresent", true, settings.asyncPresent,

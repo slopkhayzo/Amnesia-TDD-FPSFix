@@ -79,6 +79,9 @@ struct Settings {
     bool renderThreadMarshalMainGl = true;
     // [RenderThread] MarshalGlu: GLU too (off only to reproduce swapped textures).
     bool renderThreadMarshalGlu = true;
+    // [RenderThread] UploadSync: 0 fence every job (CPU wait), 1 fence only
+    // after main-thread GL (CPU wait), 2 as 1 with a GPU-side wait.
+    unsigned int renderThreadUploadSync = 2;
     // [RenderThread] StressMoves (diagnostic): move the context back every N
     // frames it spends on the render thread; 0 = off.
     unsigned int renderThreadStressMoves = 0;

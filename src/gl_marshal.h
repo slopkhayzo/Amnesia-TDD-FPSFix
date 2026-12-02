@@ -34,6 +34,9 @@ void SetRunner(void (*run)(void (*fn)(void*), void* arg)) noexcept;
 void Enter() noexcept;
 void Leave() noexcept;
 [[nodiscard]] bool Active() noexcept;
+// True when the main thread made GL calls on its upload context since the
+// last call (true when not installed). Decides whether a frame needs a fence.
+[[nodiscard]] bool TakeMainCalledGl() noexcept;
 // Calls run on the render thread so far, and episodes.
 [[nodiscard]] std::uint32_t MarshaledCalls() noexcept;
 [[nodiscard]] std::uint32_t Episodes() noexcept;

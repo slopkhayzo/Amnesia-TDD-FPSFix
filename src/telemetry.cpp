@@ -2501,12 +2501,48 @@ void EndRenderLayers() noexcept {
     }
 }
 
+// Occlusion-query reads (cOcclusionQueryOGL through GLEW), timed for the frame
+// trace: a read of a result the GPU has not produced yet stalls the render
+// thread, and frame-time spikes are mostly scene-render time.
+using GlGetQueryObjectiv = void(__stdcall*)(unsigned int id, unsigned int name, int* value);
+GlGetQueryObjectiv g_queryRead = nullptr;
+std::atomic<std::int64_t> g_queryWaitQpc{0};
+std::atomic<std::uint32_t> g_queryReads{0};
+
+void __stdcall TimedQueryRead(const unsigned int id, const unsigned int name, int* value) {
+    LARGE_INTEGER begin{};
+    LARGE_INTEGER end{};
+    QueryPerformanceCounter(&begin);
+    g_queryRead(id, name, value);
+    QueryPerformanceCounter(&end);
+    g_queryWaitQpc.fetch_add(end.QuadPart - begin.QuadPart, std::memory_order_relaxed);
+    g_queryReads.fetch_add(1, std::memory_order_relaxed);
+}
+
+void InstallQueryTiming() noexcept {
+    static bool done = false;
+    if (done || !frame_trace::Enabled()) return;
+    done = true;
+    const HMODULE glew = GetModuleHandleW(L"glew32.dll");
+    if (glew == nullptr) return;
+    auto** variable = reinterpret_cast<void**>(GetProcAddress(glew, "__glewGetQueryObjectivARB"));
+    if (variable == nullptr || *variable == nullptr) return;
+    DWORD old = 0;
+    if (!VirtualProtect(variable, sizeof(void*), PAGE_READWRITE, &old)) return;
+    g_queryRead = reinterpret_cast<GlGetQueryObjectiv>(*variable);
+    *variable = reinterpret_cast<void*>(&TimedQueryRead);
+    VirtualProtect(variable, sizeof(void*), old, &old);
+}
+
 // Overlapped frames (plan Phase 6): the render thread draws and presents the
 // frame while the main thread goes on with PostRender and the next ticks.
 struct OverlapJob {
     SceneRenderArgs render{};
     SwapArgs swap{};
     std::int64_t renderEndQpc = 0;
+    std::int64_t fenceWaitQpc = 0;
+    std::int64_t queryWaitQpc = 0;
+    std::uint32_t queryReads = 0;
 };
 OverlapJob g_overlapJob{};
 
@@ -2517,6 +2553,9 @@ void OverlapRenderJob(void* arg) {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     job->renderEndQpc = now.QuadPart;
+    job->fenceWaitQpc = render_thread::TakeFenceWaitQpc();
+    job->queryWaitQpc = g_queryWaitQpc.exchange(0, std::memory_order_relaxed);
+    job->queryReads = g_queryReads.exchange(0, std::memory_order_relaxed);
     SwapJob(&job->swap);
 }
 
@@ -2530,6 +2569,8 @@ void FinishFrameOnMain() noexcept {
     EndRenderLayers();
     overlap::FlushDeferredMoves();
     frame_trace::PendingRenderEnd(g_overlapJob.renderEndQpc);
+    frame_trace::PendingRenderWaits(g_overlapJob.fenceWaitQpc, g_overlapJob.queryWaitQpc,
+                                    g_overlapJob.queryReads);
     frame_trace::SwapAt(g_overlapJob.swap.beginQpc, g_overlapJob.swap.endQpc, true);
 }
 
@@ -2538,6 +2579,7 @@ void __fastcall SceneRenderDetour(void* self, void*, const float frameTime,
     crash_report::Heartbeat();
     FinishFrameOnMain();
     gl_marshal::InstallGlew(); // once, after glewInit
+    InstallQueryTiming();      // once, frame trace only
     if (census::Enabled()) {
         census::OnFirstFrame();
         census::SetPhase(census::Phase::render);
@@ -3558,6 +3600,9 @@ bool Initialize(const HMODULE executable, const Extensions& extensions,
                                   extensions.renderThreadHiddenUploadWindow,
                                   extensions.renderThreadFreshQueries)) {
         return false;
+    }
+    if (extensions.renderThread) {
+        render_thread::SetUploadSync(extensions.renderThreadUploadSync);
     }
     g_asyncPresentEnabled = extensions.renderThread && extensions.asyncPresent;
     if (sessionRequested && extensions.session.captureAtTick > 0 &&

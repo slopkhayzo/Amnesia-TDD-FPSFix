@@ -42,6 +42,10 @@ void WaitIdle() noexcept;
 [[nodiscard]] bool Busy() noexcept;
 // Scene frames since the context last moved, and moves so far (diagnostics).
 [[nodiscard]] unsigned int FramesSinceMove() noexcept;
+// [RenderThread] UploadSync (see render_thread.cpp).
+void SetUploadSync(unsigned int mode) noexcept;
+// QPC counts the render thread waited for upload fences since the last call.
+[[nodiscard]] std::int64_t TakeFenceWaitQpc() noexcept;
 void Shutdown() noexcept;
 
 } // namespace atdd::render_thread

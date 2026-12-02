@@ -197,6 +197,7 @@ DWORD WINAPI BootstrapThread(void* moduleParameter) {
     extensions.renderThreadFreshQueries = loaded.settings.renderThreadFreshQueries;
     extensions.renderThreadMarshalMainGl = loaded.settings.renderThreadMarshalMainGl;
     extensions.renderThreadMarshalGlu = loaded.settings.renderThreadMarshalGlu;
+    extensions.renderThreadUploadSync = loaded.settings.renderThreadUploadSync;
     extensions.renderThreadStressMoves = loaded.settings.renderThreadStressMoves;
     extensions.asyncPresent = loaded.settings.asyncPresent;
     extensions.overlap = loaded.settings.overlap;

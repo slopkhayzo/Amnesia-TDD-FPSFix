@@ -27,6 +27,7 @@ struct Extensions {
     bool renderThreadFreshQueries = true;
     bool renderThreadMarshalMainGl = true;
     bool renderThreadMarshalGlu = true;
+    unsigned int renderThreadUploadSync = 2;
     unsigned int renderThreadStressMoves = 0;
     bool asyncPresent = true;               // the present overlaps the next pass
     bool overlap = false;                   // the next ticks overlap the render

@@ -34,6 +34,7 @@ using SdlGetError = const char*(__cdecl*)();
 using GlVoid = void(__stdcall*)();
 using GlFenceSync = void*(__stdcall*)(unsigned int condition, unsigned int flags);
 using GlDeleteSync = void(__stdcall*)(void* sync);
+using GlWaitSync = void(__stdcall*)(void* sync, unsigned int flags, unsigned long long timeout);
 using GlClientWaitSync = unsigned int(__stdcall*)(void* sync, unsigned int flags,
                                                   unsigned long long timeout);
 constexpr unsigned int kGlAlreadySignaled = 0x911A;
@@ -70,6 +71,27 @@ void** g_glewWaitSync = nullptr;
 void** g_glewDeleteSync = nullptr;
 void** g_glewClientWaitSync = nullptr;
 std::uint32_t g_fenceTimeouts = 0;
+std::atomic<std::int64_t> g_fenceWaitQpc{0}; // summed until taken (frame trace)
+// [RenderThread] UploadSync: 0 a fence for every job, waited on the CPU; 1 a
+// fence only when the main thread called GL since the last one, CPU wait;
+// 2 as 1, but the GPU waits (glWaitSync), so the render thread never blocks
+// on the GPU here. A CPU wait also waits for the GPU's queued work.
+unsigned int g_uploadSync = 2;
+std::uint32_t g_fencesCreated = 0;
+std::uint32_t g_fencesSkipped = 0;
+
+// Main thread: a fence for the main thread's uploads, when one is needed.
+void* MakeUploadFence() noexcept {
+    if (*g_glewFenceSync == nullptr) return nullptr;
+    if (g_uploadSync != 0 && !gl_marshal::TakeMainCalledGl()) {
+        ++g_fencesSkipped;
+        return nullptr;
+    }
+    void* fence = reinterpret_cast<GlFenceSync>(*g_glewFenceSync)(kGlSyncGpuCommandsComplete, 0);
+    g_glFlush(); // the render context's wait needs the fence submitted
+    ++g_fencesCreated;
+    return fence;
+}
 
 bool g_enabled = false;
 bool g_failed = false;
@@ -268,12 +290,17 @@ DWORD WINAPI Loop(void*) {
             return 0;
         }
         g_stageJob.store(g_jobFn, std::memory_order_relaxed);
-        if (g_jobFence != nullptr && *g_glewClientWaitSync != nullptr) {
+        if (g_jobFence != nullptr && g_uploadSync == 2 && *g_glewWaitSync != nullptr) {
+            reinterpret_cast<GlWaitSync>(*g_glewWaitSync)(g_jobFence, 0, ~0ULL);
+            reinterpret_cast<GlDeleteSync>(*g_glewDeleteSync)(g_jobFence);
+        } else if (g_jobFence != nullptr && *g_glewClientWaitSync != nullptr) {
             // Wait on the CPU for the main thread's uploads, in 1 ms slices and
             // at most 100 ms: a fence that never signals must not stall the GPU
             // (a server-side glWaitSync would, and every later query read with it).
             g_stage.store(1, std::memory_order_relaxed);
             const auto wait = reinterpret_cast<GlClientWaitSync>(*g_glewClientWaitSync);
+            LARGE_INTEGER fenceStart{};
+            QueryPerformanceCounter(&fenceStart);
             bool signaled = false;
             for (int slice = 0; slice < 100 && !signaled; ++slice) {
                 const unsigned int status = wait(g_jobFence, 0, 1'000'000ULL);
@@ -283,6 +310,10 @@ DWORD WINAPI Loop(void*) {
                 log::Write(log::Level::warning,
                            L"Render thread: the upload fence did not signal within 100 ms.");
             }
+            LARGE_INTEGER fenceEnd{};
+            QueryPerformanceCounter(&fenceEnd);
+            g_fenceWaitQpc.fetch_add(fenceEnd.QuadPart - fenceStart.QuadPart,
+                                     std::memory_order_relaxed);
             reinterpret_cast<GlDeleteSync>(*g_glewDeleteSync)(g_jobFence);
         }
         g_stage.store(2, std::memory_order_relaxed);
@@ -709,11 +740,7 @@ void Run(void (*fn)(void*), void* arg, const bool fenceUploads) noexcept {
         g_mainInHandover = false;
         return;
     }
-    void* fence = nullptr;
-    if (fenceUploads && *g_glewFenceSync != nullptr) {
-        fence = reinterpret_cast<GlFenceSync>(*g_glewFenceSync)(kGlSyncGpuCommandsComplete, 0);
-        g_glFlush();
-    }
+    void* fence = fenceUploads ? MakeUploadFence() : nullptr;
     g_mainInHandover = true;
     Post(fn, arg, fence);
     g_mainInHandover = false;
@@ -728,11 +755,7 @@ bool Submit(void (*fn)(void*), void* arg, const bool fenceUploads) noexcept {
         return false;
     }
     WaitPrevious();
-    void* fence = nullptr;
-    if (fenceUploads && *g_glewFenceSync != nullptr) {
-        fence = reinterpret_cast<GlFenceSync>(*g_glewFenceSync)(kGlSyncGpuCommandsComplete, 0);
-        g_glFlush();
-    }
+    void* fence = fenceUploads ? MakeUploadFence() : nullptr;
     Post(fn, arg, fence, false);
     ++g_asyncJobs;
     return true;
@@ -744,6 +767,14 @@ void SetOnStall(void (*fn)() noexcept) noexcept {
 
 void SetBeforeMoveBack(void (*fn)() noexcept) noexcept {
     g_beforeMoveBack = fn;
+}
+
+void SetUploadSync(const unsigned int mode) noexcept {
+    g_uploadSync = mode;
+}
+
+std::int64_t TakeFenceWaitQpc() noexcept {
+    return g_fenceWaitQpc.exchange(0, std::memory_order_relaxed);
 }
 
 unsigned int FramesSinceMove() noexcept {
@@ -794,6 +825,9 @@ void Shutdown() noexcept {
                L"Render thread: " + std::to_wstring(g_handovers) + L" handovers, " +
                    std::to_wstring(g_asyncJobs) + L" asynchronous presents, " +
                    std::to_wstring(g_movesOut) + L" moves to the render thread, " +
+                   std::to_wstring(g_fencesCreated) + L" upload fences (" +
+                   std::to_wstring(g_fencesSkipped) + L" jobs without, sync mode " +
+                   std::to_wstring(g_uploadSync) + L"), " +
                    std::to_wstring(g_fenceTimeouts) + L" upload fence timeouts, " +
                    std::to_wstring(g_sentMessageWakes) + L" waits woken by messages, " +
                    std::to_wstring(g_postedMessagesPumped) + L" messages pumped while waiting, " +

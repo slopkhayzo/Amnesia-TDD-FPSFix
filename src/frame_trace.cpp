@@ -27,6 +27,9 @@ struct Row {
     std::int64_t tickTimeBeforeSwap = 0;
     bool earlySwap = false;
     ClockInfo clock{};
+    std::int64_t fenceWait = 0;  // render thread, QPC counts
+    std::int64_t queryWait = 0;
+    std::uint32_t queryReads = 0;
 };
 
 constexpr std::size_t kCapacity = 8192; // about 20 s at 400 FPS
@@ -91,7 +94,7 @@ void Drain() {
         // Times are QPC milliseconds; durations are milliseconds.
         std::snprintf(line, sizeof(line),
             "%llu,%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%u,%.4f,%u,%.4f,%d,%d,%llu,%llu,%llu,"
-            "%.5f,%.5f,%.5f,%.4f,%u\n",
+            "%.5f,%.5f,%.5f,%.4f,%u,%.4f,%.4f,%u\n",
             static_cast<unsigned long long>(row.frame),
             static_cast<unsigned long long>(row.sessionTick),
             Ms(row.onDrawBegin), Ms(row.onDrawEnd), Ms(row.renderBegin), Ms(row.renderEnd),
@@ -102,7 +105,9 @@ void Drain() {
             static_cast<unsigned long long>(row.clock.olderSerial),
             static_cast<unsigned long long>(row.clock.newerSerial),
             row.clock.alpha, row.clock.rawAlpha, row.clock.delayTicks,
-            row.clock.valid ? row.clock.contentQpcMs : 0.0, row.clock.sampleKind);
+            row.clock.valid ? row.clock.contentQpcMs : 0.0, row.clock.sampleKind,
+            static_cast<double>(row.fenceWait) * g_qpcToMs,
+            static_cast<double>(row.queryWait) * g_qpcToMs, row.queryReads);
         out += line;
         ++tail;
         if (out.size() > 60000) {
@@ -145,7 +150,8 @@ bool Initialize(const std::wstring& path, const std::int64_t qpcFrequency,
     WriteText("frame,session_tick,ondraw_begin,ondraw_end,render_begin,render_end,"
               "postrender_end,swap_begin,swap_end,ticks_before,tick_ms,ticks_before_swap,"
               "tick_ms_before_swap,early_swap,clock_valid,current_serial,older_serial,"
-              "newer_serial,alpha,raw_alpha,delay_ticks,content_ms,sample_kind\n");
+              "newer_serial,alpha,raw_alpha,delay_ticks,content_ms,sample_kind,fence_ms,"
+              "query_ms,query_reads\n");
     g_thread = CreateThread(nullptr, 0, &Writer, nullptr, 0, nullptr);
     if (g_thread == nullptr) {
         error = L"Frame trace: cannot start the writer thread";
@@ -236,6 +242,14 @@ void SwapAt(const std::int64_t beginQpc, const std::int64_t endQpc, const bool e
 void PendingRenderEnd(const std::int64_t endQpc) noexcept {
     if (!Enabled() || !g_pendingValid) return;
     g_pending.renderEnd = endQpc;
+}
+
+void PendingRenderWaits(const std::int64_t fenceQpc, const std::int64_t queryQpc,
+                        const std::uint32_t queryReads) noexcept {
+    if (!Enabled() || !g_pendingValid) return;
+    g_pending.fenceWait = fenceQpc;
+    g_pending.queryWait = queryQpc;
+    g_pending.queryReads = queryReads;
 }
 
 void SetSessionTick(const std::uint64_t tick) noexcept {
