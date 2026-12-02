@@ -1,4 +1,5 @@
 #include "telemetry.h"
+#include "safe_read.h"
 
 #include "camera_runtime.h"
 #include "enemy_pose_runtime.h"
@@ -471,6 +472,8 @@ constexpr std::size_t kLogicTimerReadableBytes = 0x20;
 // substantially reducing endpoint clamps at 240 Hz.
 constexpr double kPresentationHeadroomFraction = 0.55;
 
+void ReportTickParts();
+
 double QpcSeconds() noexcept {
     LARGE_INTEGER counter{};
     QueryPerformanceCounter(&counter);
@@ -582,23 +585,7 @@ void DrainRawMouseMessages() noexcept {
 }
 
 bool IsReadableMemory(const void* address, const std::size_t bytes) noexcept {
-    if (address == nullptr || bytes == 0) {
-        return false;
-    }
-    MEMORY_BASIC_INFORMATION memory{};
-    if (VirtualQuery(address, &memory, sizeof(memory)) != sizeof(memory) ||
-        memory.State != MEM_COMMIT ||
-        (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
-        return false;
-    }
-    constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                               PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                               PAGE_EXECUTE_WRITECOPY;
-    const auto begin = reinterpret_cast<std::uintptr_t>(address);
-    const auto regionBegin = reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
-    const auto regionEnd = regionBegin + memory.RegionSize;
-    return (memory.Protect & readable) != 0 && begin >= regionBegin &&
-           begin <= regionEnd && bytes <= regionEnd - begin;
+    return safe_read::IsReadable(address, bytes); // no VirtualQuery per read (safe_read.h)
 }
 
 bool __fastcall ParticleEmitterUpdateGraphicsDetour(void* self, void*, void* frustum,
@@ -1815,6 +1802,7 @@ void __fastcall EngineRunDetour(void* self, void*) {
     CompleteAsyncPresent();
     render_thread::Shutdown();
     overlap::Report();
+    ReportTickParts();
     if (g_overlapEnabled) {
         log::Write(log::Level::info,
                    L"Overlapped frames: " + std::to_wstring(g_overlapFrames) + L"; " +
@@ -2269,6 +2257,103 @@ void __fastcall LuxUpdateGamePlayerInputDetour(void* self, void*) {
     }
 }
 
+// Where a tick's time goes: the updater's three messages, the plugin's
+// end-of-tick snapshots, and the rest (engine work between the messages).
+// Histograms in 25 us bins; logged at exit.
+struct TickPartStat {
+    static constexpr std::size_t kBins = 800; // 20 ms
+    std::uint32_t bins[kBins + 1] = {};
+    std::uint32_t count = 0;
+    double sum = 0.0;
+    double max = 0.0;
+    double longSum = 0.0; // within ticks longer than kLongTickMs
+
+    void Add(const double ms) noexcept {
+        const std::size_t bin = ms <= 0.0 ? 0 : static_cast<std::size_t>(ms / 0.025);
+        ++bins[bin < kBins ? bin : kBins];
+        ++count;
+        sum += ms;
+        if (ms > max) max = ms;
+    }
+    double Percentile(const double fraction) const noexcept {
+        const auto target = static_cast<std::uint32_t>(fraction * count);
+        std::uint32_t seen = 0;
+        for (std::size_t bin = 0; bin <= kBins; ++bin) {
+            seen += bins[bin];
+            if (seen > target) return (bin + 0.5) * 0.025;
+        }
+        return max;
+    }
+};
+enum TickPart { kTickPre, kTickUpdate, kTickPost, kTickSnapshots, kTickOther, kTickTotal, kTickParts };
+const wchar_t* const kTickPartNames[kTickParts] = {L"PreUpdate", L"Update", L"PostUpdate",
+                                                   L"plugin snapshots", L"between messages",
+                                                   L"whole tick"};
+constexpr double kLongTickMs = 2.857; // one frame at 350 FPS
+TickPartStat g_tickParts[kTickParts];
+enum SnapshotPart { kSnapCamera, kSnapHands, kSnapWorld, kSnapHandPose, kSnapEnemyPose, kSnapParts };
+const wchar_t* const kSnapPartNames[kSnapParts] = {L"camera", L"hands", L"world", L"hand pose",
+                                                   L"enemy pose"};
+TickPartStat g_snapParts[kSnapParts];
+std::uint32_t g_longTicks = 0;
+std::int64_t g_tickStartQpc = 0;
+double g_tickPartMs[kTickParts] = {};
+
+double QpcMsSince(const std::int64_t start) noexcept {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart - start) * 1000.0 /
+           static_cast<double>(g_qpcFrequency.QuadPart);
+}
+
+std::int64_t QpcNow() noexcept {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+void FinishTickParts() noexcept {
+    if (g_tickStartQpc == 0) return;
+    double& total = g_tickPartMs[kTickTotal];
+    total = QpcMsSince(g_tickStartQpc);
+    g_tickStartQpc = 0;
+    g_tickPartMs[kTickOther] = total - g_tickPartMs[kTickPre] - g_tickPartMs[kTickUpdate] -
+                               g_tickPartMs[kTickPost] - g_tickPartMs[kTickSnapshots];
+    const bool longTick = total > kLongTickMs;
+    if (longTick) ++g_longTicks;
+    for (std::size_t part = 0; part < kTickParts; ++part) {
+        g_tickParts[part].Add(g_tickPartMs[part]);
+        if (longTick) g_tickParts[part].longSum += g_tickPartMs[part];
+        g_tickPartMs[part] = 0.0;
+    }
+}
+
+void ReportTickParts() {
+    const std::uint32_t ticks = g_tickParts[kTickTotal].count;
+    if (ticks == 0) return;
+    wchar_t line[256];
+    std::wstring text = L"Tick parts over " + std::to_wstring(ticks) + L" ticks (" +
+                        std::to_wstring(g_longTicks) + L" longer than 2.857 ms); ms mean/p50/p95/p99/max, mean in long ticks:";
+    for (std::size_t part = 0; part < kTickParts; ++part) {
+        const TickPartStat& stat = g_tickParts[part];
+        swprintf_s(line, L" %s %.3f/%.3f/%.3f/%.3f/%.3f, %.3f;", kTickPartNames[part],
+                   stat.sum / stat.count, stat.Percentile(0.5), stat.Percentile(0.95),
+                   stat.Percentile(0.99), stat.max,
+                   g_longTicks == 0 ? 0.0 : stat.longSum / g_longTicks);
+        text += line;
+    }
+    text += L" snapshots by kind:";
+    for (std::size_t part = 0; part < kSnapParts; ++part) {
+        const TickPartStat& stat = g_snapParts[part];
+        if (stat.count == 0) continue;
+        swprintf_s(line, L" %s %.3f/%.3f/%.3f/%.3f/%.3f;", kSnapPartNames[part],
+                   stat.sum / stat.count, stat.Percentile(0.5), stat.Percentile(0.95),
+                   stat.Percentile(0.99), stat.max);
+        text += line;
+    }
+    log::Write(log::Level::info, text);
+}
+
 void __fastcall UpdaterRunMessageDetour(void* self, void*, const int message, const float value) {
     // GuiSet::DrawMouse queues the software cursor while OnDraw listeners run.
     // Present pending native motion before that queue is built; applying it
@@ -2281,6 +2366,7 @@ void __fastcall UpdaterRunMessageDetour(void* self, void*, const int message, co
         // OnPostBufferSwap clears and OnDraw refills the GUI queues the frame
         // in flight draws.
         FinishFrameOnMain();
+        overlap::RunDeferredParticles();
     }
     if (message == 2) { // eUpdateableMessage_OnDraw
         PaceFrameStart();
@@ -2295,8 +2381,14 @@ void __fastcall UpdaterRunMessageDetour(void* self, void*, const int message, co
         census::SetPhase(census::Phase::tick);
         frame_trace::TickBegin();
         session::OnTickBegin();
+        g_tickStartQpc = QpcNow();
     }
+    const std::int64_t messageStart = QpcNow();
     g_originalUpdaterRunMessage(self, message, value);
+    if (g_tickStartQpc != 0 && message >= 4 && message <= 6) {
+        g_tickPartMs[kTickPre + (message - 4)] += QpcMsSince(messageStart);
+    }
+    const std::int64_t snapshotsStart = QpcNow();
     switch (message) {
     case 2: // eUpdateableMessage_OnDraw
         g_onDrawMessages.fetch_add(1, std::memory_order_relaxed);
@@ -2318,28 +2410,50 @@ void __fastcall UpdaterRunMessageDetour(void* self, void*, const int message, co
                 g_presentationClock.Publish(serial, QpcSeconds());
             RecordClockReset(published.resetReason);
             bool cameraCapturedThisTick = false;
-            if (g_cameraInterpolationEnabled) {
-                const camera::FrameResult captured =
-                    g_cameraRuntime.CaptureCompletedTick(serial, g_presentationClock.Generation());
-                RecordCameraResult(captured);
-                cameraCapturedThisTick = captured == camera::FrameResult::captured ||
-                                         captured == camera::FrameResult::identityChanged;
+            {
+                const std::int64_t partStart = QpcNow();
+                if (g_cameraInterpolationEnabled) {
+                    const camera::FrameResult captured =
+                        g_cameraRuntime.CaptureCompletedTick(serial, g_presentationClock.Generation());
+                    RecordCameraResult(captured);
+                    cameraCapturedThisTick = captured == camera::FrameResult::captured ||
+                                             captured == camera::FrameResult::identityChanged;
+                }
+                g_snapParts[kSnapCamera].Add(QpcMsSince(partStart));
             }
-            if (g_handsInterpolationEnabled) {
-                RecordHandsResult(
-                    g_handsRuntime.CommitCompletedTick(serial, g_presentationClock.Generation()));
+            {
+                const std::int64_t partStart = QpcNow();
+                if (g_handsInterpolationEnabled) {
+                    RecordHandsResult(
+                        g_handsRuntime.CommitCompletedTick(serial, g_presentationClock.Generation()));
+                }
+                g_snapParts[kSnapHands].Add(QpcMsSince(partStart));
             }
-            if (g_worldInterpolationEnabled) {
-                const world::BatchResult worldResult =
-                    g_worldRuntime.CommitCompletedTick(serial, g_presentationClock.Generation());
-                RecordWorldBatch(worldResult);
+            {
+                const std::int64_t partStart = QpcNow();
+                if (g_worldInterpolationEnabled) {
+                    const world::BatchResult worldResult =
+                        g_worldRuntime.CommitCompletedTick(serial, g_presentationClock.Generation());
+                    RecordWorldBatch(worldResult);
+                }
+                g_snapParts[kSnapWorld].Add(QpcMsSince(partStart));
             }
-            if (g_handsPoseInterpolationEnabled) {
-                g_poseRuntime.CommitCompletedTick(serial, g_presentationClock.Generation());
+            {
+                const std::int64_t partStart = QpcNow();
+                if (g_handsPoseInterpolationEnabled) {
+                    g_poseRuntime.CommitCompletedTick(serial, g_presentationClock.Generation());
+                }
+                g_snapParts[kSnapHandPose].Add(QpcMsSince(partStart));
             }
-            if (g_worldPoseInterpolationEnabled) {
-                g_enemyPoseRuntime.CommitCompletedTick(serial, g_presentationClock.Generation());
+            {
+                const std::int64_t partStart = QpcNow();
+                if (g_worldPoseInterpolationEnabled) {
+                    g_enemyPoseRuntime.CommitCompletedTick(serial, g_presentationClock.Generation());
+                }
+                g_snapParts[kSnapEnemyPose].Add(QpcMsSince(partStart));
             }
+            g_tickPartMs[kTickSnapshots] = QpcMsSince(snapshotsStart);
+            FinishTickParts();
             g_inTickForPresent = false;
             census::SetPhase(census::Phase::other);
             frame_trace::TickEnd();
@@ -2399,6 +2513,7 @@ OverlapJob g_overlapJob{};
 void OverlapRenderJob(void* arg) {
     auto* job = static_cast<OverlapJob*>(arg);
     g_originalSceneRender(job->render.scene, job->render.frameTime, job->render.flags);
+    overlap::SceneDrawn();
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     job->renderEndQpc = now.QuadPart;

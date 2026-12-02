@@ -45,6 +45,7 @@ add_library(AmnesiaTddFpsFix MODULE
     src/overlap.cpp
     src/crash_report.cpp
     src/gl_marshal.cpp
+    src/safe_read.cpp
     src/mouse_preview_math.cpp
     src/particle_interpolation.cpp
     src/presentation_clock.cpp
@@ -179,6 +180,7 @@ if(BUILD_TESTING)
         tests/camera_runtime_tests.cpp
         src/camera_interpolation.cpp
         src/camera_runtime.cpp
+        src/safe_read.cpp
     )
     target_include_directories(camera_runtime_tests PRIVATE src)
     target_compile_features(camera_runtime_tests PRIVATE cxx_std_20)
@@ -218,6 +220,7 @@ if(BUILD_TESTING)
         tests/hands_runtime_tests.cpp
         src/hands_interpolation.cpp
         src/hands_runtime.cpp
+        src/safe_read.cpp
     )
     target_include_directories(hands_runtime_tests PRIVATE src)
     target_compile_features(hands_runtime_tests PRIVATE cxx_std_20)
@@ -259,6 +262,7 @@ if(BUILD_TESTING)
         src/hands_interpolation.cpp
         src/pose_interpolation.cpp
         src/pose_runtime.cpp
+        src/safe_read.cpp
     )
     target_include_directories(pose_runtime_tests PRIVATE src)
     target_compile_features(pose_runtime_tests PRIVATE cxx_std_20)
@@ -280,6 +284,7 @@ if(BUILD_TESTING)
     add_executable(enemy_pose_runtime_tests
         tests/enemy_pose_runtime_tests.cpp
         src/enemy_pose_runtime.cpp
+        src/safe_read.cpp
         src/hands_interpolation.cpp
         src/pose_interpolation.cpp
     )
@@ -304,6 +309,7 @@ if(BUILD_TESTING)
         tests/world_runtime_tests.cpp
         src/hands_interpolation.cpp
         src/world_runtime.cpp
+        src/safe_read.cpp
     )
     target_include_directories(world_runtime_tests PRIVATE src)
     target_compile_features(world_runtime_tests PRIVATE cxx_std_20)

@@ -1,4 +1,5 @@
 #include "overlap.h"
+#include "safe_read.h"
 
 #include "logger.h"
 #include "render_thread.h"
@@ -85,13 +86,19 @@ struct Moved {
 std::vector<Moved> g_moved;
 
 // Visibility and render-flag changes (OnVisibleChange / OnRenderFlagsChange,
-// one function in both trees' object callbacks): it marks the object's tree
-// node and every parent as needing a property update. The render thread reads
-// and clears those marks and its tree rebuild frees and relinks nodes, so a
-// tick write here can land in a freed node. Replayed after the frame, like moves.
+// slots 0 and 1 of both trees' object callbacks; one folded function in the
+// 2023 rebuild, two identical ones in the GOG build): they mark the object's
+// tree node and every parent as needing a property update. The render thread
+// reads and clears those marks and its tree rebuild frees and relinks nodes, so
+// a tick write here can land in a freed node. Replayed after the frame.
 using PropertyChangeFn = void(__thiscall*)(void* callback, void* object);
-PropertyChangeFn g_originalPropertyChange = nullptr;
-std::vector<Moved> g_propertyChanges;
+PropertyChangeFn g_originalPropertyChange[2] = {};
+struct PropertyChange {
+    void* callback;
+    void* object;
+    std::uint32_t slot;
+};
+std::vector<PropertyChange> g_propertyChanges;
 std::uint32_t g_propertyChangesDeferred = 0;
 
 // Vertex buffer uploads the main thread makes while a frame is in flight
@@ -115,11 +122,15 @@ bool IsMain() noexcept {
     return GetCurrentThreadId() == g_mainThread;
 }
 
+void DropPendingParticles() noexcept;
+bool g_guardDropsParticles[kMaxGuards] = {}; // deletion of a world's render container
+
 std::uintptr_t __cdecl WaitGuard(const std::uint32_t slot, std::uintptr_t) {
     if (g_inFlight.load(std::memory_order_acquire) && IsMain() && g_finishFrame != nullptr) {
         ++g_guardWaits[slot];
         g_finishFrame();
     }
+    if (g_guardDropsParticles[slot] && IsMain()) DropPendingParticles();
     return g_guardTargets[slot];
 }
 
@@ -213,16 +224,17 @@ void __fastcall MovedDetour(void* callback, void*, void* entity) {
     g_originalMoved(callback, entity);
 }
 
+template <std::uint32_t Slot>
 void __fastcall PropertyChangeDetour(void* callback, void*, void* object) {
     if (g_inFlight.load(std::memory_order_acquire) && IsMain()) {
         if (g_propertyChanges.size() < g_propertyChanges.capacity()) {
-            g_propertyChanges.push_back({callback, object});
+            g_propertyChanges.push_back({callback, object, Slot});
             ++g_propertyChangesDeferred;
             return;
         }
         g_finishFrame();
     }
-    g_originalPropertyChange(callback, object);
+    g_originalPropertyChange[Slot](callback, object);
 }
 
 void __fastcall UpdateDataDetour(void* buffer, void*, const std::uint32_t types,
@@ -309,6 +321,114 @@ void* FindGetFrustum(const HMODULE executable) {
     return nullptr;
 }
 
+// cWorld::UpdateParticles (non-virtual): cWorld::Update logs each step with
+// its source line; the particle step is "push 0xD4 (line 212); ... push
+// "Particles"; ...; mov ecx, <world>; ...; call UpdateParticles", in the GOG
+// build and the 2023 rebuild alike.
+void* FindUpdateParticles(const HMODULE executable) {
+    const auto* base = reinterpret_cast<const std::uint8_t*>(executable);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    const std::size_t imageSize = nt->OptionalHeader.SizeOfImage;
+    const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+    const std::uint8_t* text = nullptr;
+    std::size_t textSize = 0;
+    for (unsigned int index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
+        if (std::memcmp(section[index].Name, ".text", 5) == 0) {
+            text = base + section[index].VirtualAddress;
+            textSize = section[index].Misc.VirtualSize;
+        }
+    }
+    if (text == nullptr) return nullptr;
+    // "\0Particles\0": the string, preceded by another string's terminator.
+    static const char kName[] = "\0Particles";
+    static const std::uint8_t kLine[] = {0x68, 0xD4, 0x00, 0x00, 0x00};
+    void* found = nullptr;
+    unsigned int matches = 0;
+    for (std::size_t at = 0; at + sizeof(kName) <= imageSize; ++at) {
+        if (base[at] != 0 || std::memcmp(base + at, kName, sizeof(kName)) != 0) continue;
+        const auto stringVa =
+            static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(base + at + 1));
+        std::uint8_t push[5] = {0x68};
+        std::memcpy(push + 1, &stringVa, 4);
+        for (std::size_t code = 16; code + 80 <= textSize; ++code) {
+            if (text[code] != 0x68 || std::memcmp(text + code, push, 5) != 0) continue;
+            bool line = false;
+            for (std::size_t back = 5; back <= 16; ++back) {
+                if (std::memcmp(text + code - back, kLine, sizeof(kLine)) == 0) line = true;
+            }
+            if (!line) continue;
+            for (std::size_t mov = code + 5; mov < code + 64; ++mov) {
+                if (text[mov] != 0x8B || text[mov + 1] < 0xC8 || text[mov + 1] > 0xCF) continue;
+                for (std::size_t call = mov + 2; call < mov + 14; ++call) {
+                    if (text[call] != 0xE8) continue;
+                    std::int32_t rel = 0;
+                    std::memcpy(&rel, text + call + 1, 4);
+                    const std::uint8_t* target = text + call + 5 + rel;
+                    if (target >= text && target < text + textSize) {
+                        found = const_cast<std::uint8_t*>(target);
+                        ++matches;
+                    }
+                    break;
+                }
+                break;
+            }
+        }
+    }
+    return matches == 1 ? found : nullptr;
+}
+
+// The tick's particle step must not run while the frame in flight draws its
+// scene: emitters build their vertices from the live particle arrays, which
+// the step emits into, kills from and recycles (a particle read mid-update
+// crashed the render thread, 2026-11-29). Waiting for the scene cost about
+// 1 ms in most Nave ticks, so the step is postponed instead: it runs at the
+// next particle step or between updater messages once the frame is done
+// (particles feed nothing else in the game). A world being destroyed (its
+// render containers are deleted) drops a postponed step.
+using UpdateParticlesFn = void(__thiscall*)(void* world, float step);
+UpdateParticlesFn g_originalUpdateParticles = nullptr;
+HANDLE g_sceneDrawn = nullptr; // manual reset: set while no scene is being drawn
+void* g_pendingWorld = nullptr;
+std::vector<float> g_pendingSteps;
+std::uint32_t g_particleStepsPostponed = 0;
+std::uint32_t g_particleStepsDropped = 0;
+
+bool SceneBeingDrawn() noexcept {
+    return g_inFlight.load(std::memory_order_acquire) &&
+           WaitForSingleObject(g_sceneDrawn, 0) != WAIT_OBJECT_0;
+}
+
+void DropPendingParticles() noexcept {
+    g_particleStepsDropped += static_cast<std::uint32_t>(g_pendingSteps.size());
+    g_pendingSteps.clear();
+    g_pendingWorld = nullptr;
+}
+
+void RunPendingParticles() noexcept {
+    if (g_pendingWorld == nullptr) return;
+    void* const world = g_pendingWorld;
+    g_pendingWorld = nullptr;
+    for (const float step : g_pendingSteps) g_originalUpdateParticles(world, step);
+    g_pendingSteps.clear();
+}
+
+void __fastcall UpdateParticlesDetour(void* world, void*, const float step) {
+    if (!IsMain()) {
+        g_originalUpdateParticles(world, step);
+        return;
+    }
+    if (SceneBeingDrawn()) {
+        if (g_pendingWorld != nullptr && g_pendingWorld != world) DropPendingParticles();
+        g_pendingWorld = world;
+        g_pendingSteps.push_back(step);
+        ++g_particleStepsPostponed;
+        return;
+    }
+    RunPendingParticles();
+    g_originalUpdateParticles(world, step);
+}
+
 } // namespace
 
 bool Install(const HMODULE executable, void (*finishFrame)() noexcept, std::wstring& error) {
@@ -342,23 +462,33 @@ bool Install(const HMODULE executable, void (*finishFrame)() noexcept, std::wstr
             error = L"Overlap: container guards: " + rttiError;
             return false;
         }
+        // A world deletes its containers: a postponed particle step for it is dropped.
+        const std::size_t slot = FindDeletingDestructor(vtable);
+        const std::size_t index = g_guardCount;
+        if (slot == SIZE_MAX || !GuardSlot(vtable, slot, std::string("delete ") + name)) {
+            error = L"Overlap: no deletion guard for " + std::wstring(name, name + std::strlen(name));
+            return false;
+        }
+        g_guardDropsParticles[index] = true;
     }
     {
         void* const* dynamicCallback =
             rtti::FindVtable(executable, "cDynBoxTreeObjectCallback@hpl", rttiError, 0);
         void* const* staticCallback =
             rtti::FindVtable(executable, "cRenderableContainerObjectCallback@hpl", rttiError, 0);
+        // Both classes share the two functions (checked), whether folded or not.
         if (dynamicCallback == nullptr || staticCallback == nullptr ||
-            dynamicCallback[0] != dynamicCallback[1] || staticCallback[0] != dynamicCallback[0] ||
-            staticCallback[1] != dynamicCallback[0]) {
+            staticCallback[0] != dynamicCallback[0] || staticCallback[1] != dynamicCallback[1]) {
             error = L"Overlap: container object callbacks: unexpected layout " + rttiError;
             return false;
         }
-        g_originalPropertyChange = reinterpret_cast<PropertyChangeFn>(dynamicCallback[0]);
+        g_originalPropertyChange[0] = reinterpret_cast<PropertyChangeFn>(dynamicCallback[0]);
+        g_originalPropertyChange[1] = reinterpret_cast<PropertyChangeFn>(dynamicCallback[1]);
+        void* const detours[2] = {reinterpret_cast<void*>(&PropertyChangeDetour<0>),
+                                  reinterpret_cast<void*>(&PropertyChangeDetour<1>)};
         for (void* const* vtable : {dynamicCallback, staticCallback}) {
             for (std::size_t slot = 0; slot < 2; ++slot) {
-                if (!PatchSlot(vtable, slot, reinterpret_cast<void*>(&PropertyChangeDetour),
-                               nullptr)) {
+                if (!PatchSlot(vtable, slot, detours[slot], nullptr)) {
                     error = L"Overlap: cannot patch a container object callback";
                     return false;
                 }
@@ -369,7 +499,9 @@ bool Install(const HMODULE executable, void (*finishFrame)() noexcept, std::wstr
     // (the primary one, offset 0, holds the render-callback methods above).
     void* const* moved =
         rtti::FindVtable(executable, "cDynBoxTreeObjectCallback@hpl", rttiError, 4);
-    if (moved != nullptr && moved[0] == reinterpret_cast<void*>(g_originalPropertyChange)) {
+    if (moved != nullptr &&
+        (moved[0] == reinterpret_cast<void*>(g_originalPropertyChange[0]) ||
+         moved[0] == reinterpret_cast<void*>(g_originalPropertyChange[1]))) {
         error = L"Overlap: cDynBoxTreeObjectCallback: OnTransformUpdate not found";
         return false;
     }
@@ -381,17 +513,45 @@ bool Install(const HMODULE executable, void (*finishFrame)() noexcept, std::wstr
         return false;
     }
     {
+        // OnPostTranslucentDraw calls two draws; the effect renderer's
+        // RenderTrans is a plain call in the 2023 rebuild and a tail jump in
+        // the GOG build (picking the last call took the other one there).
+        // Candidates are every call and tail-jump target up to the return;
+        // RenderTrans is the one that tests [[arg] + 0x130] + 0x6C.
         const auto* code = static_cast<const std::uint8_t*>(callbacks[1]);
-        std::uintptr_t last = 0;
+        const auto isRenderTrans = [](const std::uint8_t* body) {
+            bool flags = false;
+            bool test = false;
+            for (std::size_t at = 0; at + 4 <= 0x40; ++at) {
+                if (body[at] == 0x30 && body[at + 1] == 0x01 && body[at + 2] == 0x00 &&
+                    body[at + 3] == 0x00) {
+                    flags = true;
+                }
+                if (body[at] == 0x80 && body[at + 1] >= 0x78 && body[at + 1] <= 0x7F &&
+                    body[at + 2] == 0x6C && body[at + 3] == 0x00) {
+                    test = true;
+                }
+            }
+            return flags && test;
+        };
+        std::uintptr_t found = 0;
+        unsigned int matches = 0;
         for (std::size_t at = 0; at + 5 <= 0x60; ++at) {
             if (code[at] == 0xC2 && code[at + 1] == 0x04 && code[at + 2] == 0x00) break;
-            if (code[at] == 0xE8) {
-                std::int32_t rel = 0;
-                std::memcpy(&rel, code + at + 1, 4);
-                last = reinterpret_cast<std::uintptr_t>(code + at + 5) + rel;
+            if (code[at] != 0xE8 && code[at] != 0xE9) continue;
+            std::int32_t rel = 0;
+            std::memcpy(&rel, code + at + 1, 4);
+            const auto target = reinterpret_cast<std::uintptr_t>(code + at + 5) + rel;
+            if (safe_read::IsReadable(reinterpret_cast<const void*>(target), 0x44) &&
+                isRenderTrans(reinterpret_cast<const std::uint8_t*>(target))) {
+                found = target;
+                ++matches;
             }
+            if (code[at] == 0xE9) break; // a tail jump ends the function
+            at += 4;
         }
-        g_effectRenderTrans = reinterpret_cast<EffectRenderFn>(last);
+        g_effectRenderTrans =
+            matches == 1 ? reinterpret_cast<EffectRenderFn>(found) : nullptr;
         if (HMODULE crt = GetModuleHandleW(L"MSVCR100.dll")) {
             g_msize = reinterpret_cast<MsizeFn>(GetProcAddress(crt, "_msize"));
         }
@@ -427,12 +587,26 @@ bool Install(const HMODULE executable, void (*finishFrame)() noexcept, std::wstr
         error = L"Overlap: cCamera::GetFrustum hook failed";
         return false;
     }
+    void* updateParticles = FindUpdateParticles(executable);
+    g_sceneDrawn = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    g_pendingSteps.reserve(16);
+    if (updateParticles == nullptr || g_sceneDrawn == nullptr) {
+        error = L"Overlap: cWorld::UpdateParticles: expected one signature match";
+        return false;
+    }
+    status = MH_CreateHook(updateParticles, reinterpret_cast<void*>(&UpdateParticlesDetour),
+                           reinterpret_cast<void**>(&g_originalUpdateParticles));
+    if (status == MH_OK) status = MH_QueueEnableHook(updateParticles);
+    if (status != MH_OK) {
+        error = L"Overlap: cWorld::UpdateParticles hook failed";
+        return false;
+    }
     g_installed = true;
     log::Write(log::Level::info,
                L"Overlap: " + std::to_wstring(deletionGuards) + L" deletion guards, " +
                    std::to_wstring(g_guardCount - deletionGuards) +
                    L" container guards, moved-object deferral, render callback skip, "
-                   L"frozen camera frustum.");
+                   L"frozen camera frustum, particle steps postponed past the scene.");
     return true;
 }
 
@@ -449,8 +623,24 @@ bool FrameInFlight() noexcept {
 }
 
 void SetFrameInFlight(const bool inFlight, void* frozenCamera) noexcept {
+    if (g_sceneDrawn != nullptr) {
+        if (inFlight) {
+            ResetEvent(g_sceneDrawn);
+        } else {
+            SetEvent(g_sceneDrawn);
+        }
+    }
     g_frozenCamera.store(inFlight ? frozenCamera : nullptr, std::memory_order_release);
     g_inFlight.store(inFlight, std::memory_order_release);
+}
+
+void SceneDrawn() noexcept {
+    if (g_sceneDrawn != nullptr) SetEvent(g_sceneDrawn);
+}
+
+void RunDeferredParticles() noexcept {
+    if (g_originalUpdateParticles == nullptr || !IsMain() || SceneBeingDrawn()) return;
+    RunPendingParticles();
 }
 
 void FlushDeferredMoves() noexcept {
@@ -458,8 +648,8 @@ void FlushDeferredMoves() noexcept {
         g_originalMoved(moved.callback, moved.entity);
     }
     g_moved.clear();
-    for (const Moved& change : g_propertyChanges) {
-        g_originalPropertyChange(change.callback, change.entity);
+    for (const PropertyChange& change : g_propertyChanges) {
+        g_originalPropertyChange[change.slot](change.callback, change.object);
     }
     g_propertyChanges.clear();
     for (const Upload& upload : g_uploads) {
@@ -545,6 +735,8 @@ void Report() noexcept {
                    std::to_wstring(g_callbacksSkipped) + L" render callbacks skipped, " +
                    std::to_wstring(g_effectFrames) + L" overlapped frames with effects, " +
                    std::to_wstring(g_frozenFrustums) + L" frozen frustum reads, " +
+                   std::to_wstring(g_particleStepsPostponed) + L" particle steps postponed (" +
+                   std::to_wstring(g_particleStepsDropped) + L" dropped), " +
                    std::to_wstring(g_movedOffMain.load()) + L" moves off the main thread, " +
                    std::to_wstring(g_movedMainBusy) + L" main-thread moves while the render "
                    L"thread was busy (first from rva 0x" +

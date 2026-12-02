@@ -1,4 +1,5 @@
 #include "crash_report.h"
+#include "safe_read.h"
 
 #include <TlHelp32.h>
 
@@ -78,6 +79,8 @@ LONG CALLBACK Handler(EXCEPTION_POINTERS* info) {
     if (code != 0xC0000374 && code != 0xC0000005 && code != 0xC0000409 && code != 0xC000041D) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // A readability probe catches its own faults (safe_read.h).
+    if (code == 0xC0000005 && safe_read::Probing()) return EXCEPTION_CONTINUE_SEARCH;
     if (g_reported.exchange(true)) return EXCEPTION_CONTINUE_SEARCH;
     const DWORD self = GetCurrentThreadId();
     int selfIndex = -1;

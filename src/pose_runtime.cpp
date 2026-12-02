@@ -1,4 +1,5 @@
 #include "pose_runtime.h"
+#include "safe_read.h"
 
 #include <Windows.h>
 
@@ -31,10 +32,7 @@ bool HasAccess(const void* address, const std::size_t bytes, const DWORD allowed
 }
 
 bool IsReadable(const void* address, const std::size_t bytes) noexcept {
-    constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                               PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                               PAGE_EXECUTE_WRITECOPY;
-    return HasAccess(address, bytes, readable);
+    return safe_read::IsReadable(address, bytes); // no VirtualQuery per read (safe_read.h)
 }
 
 bool IsWritable(void* address, const std::size_t bytes) noexcept {

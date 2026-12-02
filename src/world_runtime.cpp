@@ -1,5 +1,7 @@
 #include "world_runtime.h"
 
+#include "safe_read.h"
+
 #include <Windows.h>
 
 #include <cmath>
@@ -29,24 +31,9 @@ constexpr std::int32_t kFirstPropType = 0;
 constexpr std::int32_t kPropTypeLastEnum = 16;
 constexpr std::int32_t kEnemyTypeGrunt = 0;
 
+// Every tick reads hundreds of fields; a VirtualQuery per read cost 0.4-1.5 ms.
 bool IsReadable(const void* address, const std::size_t bytes) noexcept {
-    if (address == nullptr || bytes == 0) {
-        return false;
-    }
-    MEMORY_BASIC_INFORMATION memory{};
-    if (VirtualQuery(address, &memory, sizeof(memory)) != sizeof(memory) ||
-        memory.State != MEM_COMMIT || (memory.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
-        return false;
-    }
-    const DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                           PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if ((memory.Protect & readable) == 0) {
-        return false;
-    }
-    const auto start = reinterpret_cast<std::uintptr_t>(address);
-    const auto regionStart = reinterpret_cast<std::uintptr_t>(memory.BaseAddress);
-    const auto regionEnd = regionStart + memory.RegionSize;
-    return start >= regionStart && start <= regionEnd && bytes <= regionEnd - start;
+    return safe_read::IsReadable(address, bytes);
 }
 
 bool IsWritable(void* address, const std::size_t bytes) noexcept {
