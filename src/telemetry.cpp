@@ -6,6 +6,7 @@
 #include "frame_cadence.h"
 #include "census.h"
 #include "overlap.h"
+#include "occlusion.h"
 #include "crash_report.h"
 #include "gl_marshal.h"
 #include "render_thread.h"
@@ -267,9 +268,14 @@ pose::Runtime g_poseRuntime;
 bool g_handsPoseInterpolationEnabled = false;
 bool g_poseInvalidDiagnosticLogged = false;
 enemy_pose::Runtime g_enemyPoseRuntime;
+std::atomic<std::uint32_t> g_frozenWorldReads{0}; // render-thread layers (see below)
+std::atomic<std::uint32_t> g_palettesKept{0};
+std::atomic<std::uint32_t> g_frozenPositionReads{0};
 bool g_worldPoseInterpolationEnabled = false;
 bool g_ragdollPoseInterpolationEnabled = true;
 bool g_particleInterpolationEnabled = false;
+bool g_reuseOcclusion = false;           // [RenderThread] ReuseOcclusion
+unsigned int g_reuseOcclusionAfterUs = 100;
 thread_local bool g_particlePresentationActive = false;
 thread_local bool g_particleDetourActive = false;
 thread_local double g_particlePresentationAlpha = 0.0;
@@ -941,6 +947,7 @@ void SwapJob(void* arg) {
         frame_capture::BeforePresent(args->window, args->info);
     }
     g_originalSwapWindow(args->window);
+    occlusion::OnPresent();
     QueryPerformanceCounter(&now);
     args->endQpc = now.QuadPart;
 }
@@ -1802,7 +1809,20 @@ void __fastcall EngineRunDetour(void* self, void*) {
     CompleteAsyncPresent();
     render_thread::Shutdown();
     overlap::Report();
+    log::Write(log::Level::info,
+               L"Render-thread layers: " +
+                   std::to_wstring(g_frozenWorldReads.load(std::memory_order_relaxed)) +
+                   L" frozen attachment matrix reads, " +
+                   std::to_wstring(g_frozenPositionReads.load(std::memory_order_relaxed)) +
+                   L" position reads, " +
+                   std::to_wstring(g_palettesKept.load(std::memory_order_relaxed)) +
+                   L" interpolated palettes kept, " +
+                   std::to_wstring(g_handsRuntime.TakePrecomputeMisses()) +
+                   L" hand submeshes without a precomputed matrix, " +
+                   std::to_wstring(g_handsRuntime.TakeLiveSnapshots()) +
+                   L" frames with the hands frozen uninterpolated.");
     ReportTickParts();
+    occlusion::Report();
     if (g_overlapEnabled) {
         log::Write(log::Level::info,
                    L"Overlapped frames: " + std::to_wstring(g_overlapFrames) + L"; " +
@@ -1952,6 +1972,99 @@ void __cdecl NewtonTransformCallbackDetour(void* newtonBody, const float* matrix
     if (g_worldInterpolationEnabled && g_newtonBodyGetUserData != nullptr) {
         g_worldRuntime.NotifyBodyMoved(g_newtonBodyGetUserData(newtonBody));
     }
+}
+
+// Frames drawn on the render thread while the next tick runs. The tick moves
+// the hands, the held object and its attachments, and animates their bones,
+// while the frame reads them; the interpolation layers therefore prepare all of
+// it on the main thread before the post (hands_runtime.h SetConcurrent), and
+// these hooks keep the render thread on that prepared state:
+// - iEntity3D::GetWorldMatrix and GetWorldPosition of a hand-object attachment
+//   (lamp light, flare, particles) return the frozen interpolated matrix and its
+//   translation (the renderer reads both: the light's matrix, the billboard's
+//   camera-facing direction from its position);
+// - cMeshEntity::UpdateGraphicsForFrame keeps a palette the pose layers have
+//   built on the main thread instead of rebuilding it from the live (moving) bones.
+using EntityGetWorldMatrixFn = hands::Matrix*(__thiscall*)(void* entity);
+EntityGetWorldMatrixFn g_originalEntityGetWorldMatrix = nullptr;
+using EntityGetWorldPositionFn = float*(__thiscall*)(void* entity, float* out);
+EntityGetWorldPositionFn g_originalEntityGetWorldPosition = nullptr;
+void* g_entityGetWorldPosition = nullptr;
+
+// iEntity3D::GetWorldPosition (cVector3f by value: hidden result pointer, ret 4)
+// sits next to GetWorldMatrix in both builds and calls the same
+// UpdateWorldTransform:
+//   push ebp; mov ebp,esp; push esi; mov esi,ecx; call UpdateWorldTransform;
+//   fld [esi+0x78]; mov eax,[ebp+8]; fstp [eax]; fld [esi+0x88]; ...
+// GetWorldMatrix = push esi; mov esi,ecx; call UpdateWorldTransform; lea eax,[esi+0x6C].
+void* FindEntityGetWorldPosition(void* getWorldMatrix) noexcept {
+    auto* const gwm = static_cast<const std::uint8_t*>(getWorldMatrix);
+    if (gwm == nullptr || !IsReadableMemory(gwm, 13) || gwm[0] != 0x56 || gwm[1] != 0x8B ||
+        gwm[2] != 0xF1 || gwm[3] != 0xE8) {
+        return nullptr;
+    }
+    std::int32_t rel = 0;
+    std::memcpy(&rel, gwm + 4, sizeof(rel));
+    const std::uint8_t* const update = gwm + 8 + rel;
+    static constexpr std::uint8_t kHead[] = {0x55, 0x8B, 0xEC, 0x56, 0x8B, 0xF1, 0xE8};
+    static constexpr std::uint8_t kTail[] = {0xD9, 0x46, 0x78, 0x8B, 0x45, 0x08, 0xD9, 0x18,
+                                             0xD9, 0x86, 0x88, 0x00, 0x00, 0x00};
+    constexpr std::size_t kWindow = 0x400;
+    constexpr std::size_t kLength = sizeof(kHead) + 4 + sizeof(kTail);
+    if (!IsReadableMemory(gwm, kWindow + kLength)) return nullptr;
+    void* found = nullptr;
+    for (std::size_t offset = 0; offset < kWindow; ++offset) {
+        const std::uint8_t* const at = gwm + offset;
+        if (std::memcmp(at, kHead, sizeof(kHead)) != 0 ||
+            std::memcmp(at + sizeof(kHead) + 4, kTail, sizeof(kTail)) != 0) {
+            continue;
+        }
+        std::memcpy(&rel, at + sizeof(kHead), sizeof(rel));
+        if (at + sizeof(kHead) + 4 + rel != update) continue;
+        if (found != nullptr) return nullptr; // ambiguous
+        found = const_cast<std::uint8_t*>(at);
+    }
+    return found;
+}
+using MeshUpdateGraphicsFn = void(__thiscall*)(void* mesh, float frameTime);
+MeshUpdateGraphicsFn g_originalMeshUpdateGraphics = nullptr;
+DWORD g_renderThreadId = 0;
+
+bool OnRenderThread() noexcept {
+    if (g_renderThreadId == 0) g_renderThreadId = render_thread::ThreadId();
+    return g_renderThreadId != 0 && GetCurrentThreadId() == g_renderThreadId;
+}
+
+hands::Matrix* __fastcall EntityGetWorldMatrixDetour(void* self, void*) {
+    if (g_handsRuntime.HasFrozen() && OnRenderThread()) {
+        if (const hands::Matrix* frozen = g_handsRuntime.FrozenWorld(self)) {
+            g_frozenWorldReads.fetch_add(1, std::memory_order_relaxed);
+            return const_cast<hands::Matrix*>(frozen);
+        }
+    }
+    return g_originalEntityGetWorldMatrix(self);
+}
+
+float* __fastcall EntityGetWorldPositionDetour(void* self, void*, float* out) {
+    if (g_handsRuntime.HasFrozen() && OnRenderThread()) {
+        if (const hands::Matrix* frozen = g_handsRuntime.FrozenWorld(self)) {
+            g_frozenPositionReads.fetch_add(1, std::memory_order_relaxed);
+            out[0] = frozen->values[3];
+            out[1] = frozen->values[7];
+            out[2] = frozen->values[11];
+            return out;
+        }
+    }
+    return g_originalEntityGetWorldPosition(self, out);
+}
+
+void __fastcall MeshUpdateGraphicsDetour(void* self, void*, const float frameTime) {
+    if ((g_poseRuntime.PreparedMesh(self) || g_enemyPoseRuntime.OverridesMesh(self)) &&
+        OnRenderThread()) {
+        g_palettesKept.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    g_originalMeshUpdateGraphics(self, frameTime);
 }
 
 hands::Matrix* __fastcall SubMeshGetModelMatrixDetour(void* self, void*, void* frustum) {
@@ -2521,8 +2634,12 @@ void __stdcall TimedQueryRead(const unsigned int id, const unsigned int name, in
 
 void InstallQueryTiming() noexcept {
     static bool done = false;
-    if (done || !frame_trace::Enabled()) return;
+    if (done) return;
     done = true;
+    if (g_reuseOcclusion || frame_trace::Enabled()) {
+        occlusion::Install(GetModuleHandleW(nullptr), g_reuseOcclusion, g_reuseOcclusionAfterUs);
+    }
+    if (!frame_trace::Enabled()) return;
     const HMODULE glew = GetModuleHandleW(L"glew32.dll");
     if (glew == nullptr) return;
     auto** variable = reinterpret_cast<void**>(GetProcAddress(glew, "__glewGetQueryObjectivARB"));
@@ -2579,7 +2696,7 @@ void __fastcall SceneRenderDetour(void* self, void*, const float frameTime,
     crash_report::Heartbeat();
     FinishFrameOnMain();
     gl_marshal::InstallGlew(); // once, after glewInit
-    InstallQueryTiming();      // once, frame trace only
+    InstallQueryTiming();      // once: occlusion hook; query timing (frame trace only)
     if (census::Enabled()) {
         census::OnFirstFrame();
         census::SetPhase(census::Phase::render);
@@ -2690,6 +2807,7 @@ void __fastcall SceneRenderDetour(void* self, void*, const float frameTime,
             g_mouseHandsCorrectionFailed.fetch_add(1, std::memory_order_relaxed);
             mouseHandsCorrectionReady = false;
         }
+        g_handsRuntime.SetConcurrent(render_thread::OwnsContext());
         const hands::FrameResult handsResult = g_handsRuntime.BeginRender(clockSample);
         RecordHandsResult(handsResult);
         if (mouseHandsCorrectionReady &&
@@ -3477,6 +3595,16 @@ void RollBackHooks(const target::Mapping& mapping) {
     if (mapping.subMeshGetModelMatrix != nullptr) {
         MH_RemoveHook(mapping.subMeshGetModelMatrix);
     }
+    if (mapping.entityGetWorldMatrix != nullptr) {
+        MH_RemoveHook(mapping.entityGetWorldMatrix);
+    }
+    if (mapping.meshEntityUpdateGraphics != nullptr) {
+        MH_RemoveHook(mapping.meshEntityUpdateGraphics);
+    }
+    if (g_entityGetWorldPosition != nullptr) {
+        MH_RemoveHook(g_entityGetWorldPosition);
+        g_entityGetWorldPosition = nullptr;
+    }
     if (mapping.particleEmitterUpdateGraphics != nullptr) {
         MH_RemoveHook(mapping.particleEmitterUpdateGraphics);
     }
@@ -3603,6 +3731,8 @@ bool Initialize(const HMODULE executable, const Extensions& extensions,
     }
     if (extensions.renderThread) {
         render_thread::SetUploadSync(extensions.renderThreadUploadSync);
+        g_reuseOcclusion = extensions.renderThreadReuseOcclusion;
+        g_reuseOcclusionAfterUs = extensions.renderThreadReuseOcclusionAfterUs;
     }
     g_asyncPresentEnabled = extensions.renderThread && extensions.asyncPresent;
     if (sessionRequested && extensions.session.captureAtTick > 0 &&
@@ -3698,6 +3828,34 @@ bool Initialize(const HMODULE executable, const Extensions& extensions,
             error = HookError(L"MH_CreateHook(cSubMeshEntity::GetModelMatrix)", status);
             RollBackHooks(mapping);
             return false;
+        }
+    }
+    const bool renderThreadLayers = extensions.renderThread &&
+                                    mapping.entityGetWorldMatrix != nullptr &&
+                                    mapping.meshEntityUpdateGraphics != nullptr;
+    if (renderThreadLayers) {
+        status = MH_CreateHook(mapping.entityGetWorldMatrix, &EntityGetWorldMatrixDetour,
+                               reinterpret_cast<void**>(&g_originalEntityGetWorldMatrix));
+        if (status == MH_OK) {
+            status = MH_CreateHook(mapping.meshEntityUpdateGraphics, &MeshUpdateGraphicsDetour,
+                                   reinterpret_cast<void**>(&g_originalMeshUpdateGraphics));
+        }
+        if (status != MH_OK) {
+            error = HookError(L"MH_CreateHook(render-thread layers)", status);
+            RollBackHooks(mapping);
+            return false;
+        }
+        // Optional: without it the attachments' positions are read live.
+        g_entityGetWorldPosition = FindEntityGetWorldPosition(mapping.entityGetWorldMatrix);
+        if (g_entityGetWorldPosition != nullptr &&
+            MH_CreateHook(g_entityGetWorldPosition, &EntityGetWorldPositionDetour,
+                          reinterpret_cast<void**>(&g_originalEntityGetWorldPosition)) != MH_OK) {
+            g_entityGetWorldPosition = nullptr;
+        }
+        if (g_entityGetWorldPosition == nullptr) {
+            log::Write(log::Level::warning,
+                       L"iEntity3D::GetWorldPosition not found: render-thread frames read the "
+                       L"lamp's light and flare positions live.");
         }
     }
 
@@ -3891,6 +4049,13 @@ bool Initialize(const HMODULE executable, const Extensions& extensions,
     }
     if (status == MH_OK && (handsInterpolationEnabled || worldInterpolationEnabled)) {
         status = MH_QueueEnableHook(mapping.subMeshGetModelMatrix);
+    }
+    if (status == MH_OK && renderThreadLayers) {
+        status = MH_QueueEnableHook(mapping.entityGetWorldMatrix);
+        if (status == MH_OK) status = MH_QueueEnableHook(mapping.meshEntityUpdateGraphics);
+        if (status == MH_OK && g_entityGetWorldPosition != nullptr) {
+            status = MH_QueueEnableHook(g_entityGetWorldPosition);
+        }
     }
     if (status == MH_OK && particleInterpolationEnabled) {
         status = MH_QueueEnableHook(mapping.particleEmitterUpdateGraphics);

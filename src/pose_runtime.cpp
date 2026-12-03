@@ -138,6 +138,7 @@ UpdateResult Runtime::BeginRender(const clock::Sample& clockSample,
         (void)EndRender();
     }
     clockSample_ = clockSample;
+    preparedMesh_ = nullptr;
     renderActive_ = targetMesh_ != nullptr && tickSerial == currentSerial_;
     if (!renderActive_ || functions_.updateGraphicsForFrame == nullptr) {
         return UpdateResult::notTarget;
@@ -145,6 +146,7 @@ UpdateResult Runtime::BeginRender(const clock::Sample& clockSample,
     using UpdateGraphicsForFrame = void(__thiscall*)(void*, float);
     reinterpret_cast<UpdateGraphicsForFrame>(functions_.updateGraphicsForFrame)(
         targetMesh_, frameTime);
+    preparedMesh_ = targetMesh_;
     return OnMeshUpdated(targetMesh_);
 }
 
@@ -238,6 +240,7 @@ UpdateResult Runtime::OnMeshUpdated(void* mesh) noexcept {
 
 bool Runtime::EndRender() noexcept {
     renderActive_ = false;
+    preparedMesh_ = nullptr;
     if (!overridden_) return true;
     const std::size_t bytes = overrideBoneCount_ * sizeof(hands::Matrix);
     const bool restored = IsWritable(overrideBuffer_, bytes);

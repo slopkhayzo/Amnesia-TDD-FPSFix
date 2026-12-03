@@ -769,6 +769,10 @@ void SetBeforeMoveBack(void (*fn)() noexcept) noexcept {
     g_beforeMoveBack = fn;
 }
 
+DWORD ThreadId() noexcept {
+    return g_thread != nullptr ? GetThreadId(g_thread) : 0;
+}
+
 void SetUploadSync(const unsigned int mode) noexcept {
     g_uploadSync = mode;
 }

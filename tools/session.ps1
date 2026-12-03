@@ -226,7 +226,11 @@ try {
         if (-not $source) { Put 'Session' 'AutoLoad' 'false' }
     }
     Put 'Telemetry' 'FrameTrace' ($(if ($NoFrameTrace) { 'false' } else { 'true' }))
-    if ($EarlyPresent) { Put 'Experimental' 'EarlyPresent' 'true' }
+    # Off unless asked for (on by default since 1.1.0), so recordings and A/B
+    # runs keep their meaning; -Set RenderThread.Enabled=true... turns it on.
+    Put 'Experimental' 'EarlyPresent' ($(if ($EarlyPresent) { 'true' } else { 'false' }))
+    Put 'RenderThread' 'Enabled' 'false'
+    Put 'RenderThread' 'Overlap' 'false'
     if ($TargetFps -gt 0) {
         Put 'Features' 'PresentationLimiter' 'true'
         Put 'Timing' 'TargetFPS' "$TargetFps"

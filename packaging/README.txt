@@ -1,4 +1,4 @@
-AmnesiaTDD.FPSFix 1.0.1
+AmnesiaTDD.FPSFix 1.1.0
 =======================
 
 AmnesiaTDD.FPSFix decouples presentation from Amnesia: The Dark Descent's
@@ -31,7 +31,7 @@ FD90F172BCCD1F3BAF672694952351B8C30EC308618BDFB3F902D9415E5C1011
 
 Other storefronts and executable revisions are allowed by the compatibility
 scanner, but are unverified until tested. A successful signature scan means
-that the executable has the exact code and layout assumptions used by 1.0.1;
+that the executable has the exact code and layout assumptions used by 1.1.0;
 it is not a general promise that every revision will match.
 
 INSTALLATION
@@ -62,7 +62,13 @@ internal presentation limiter is not implemented, and TargetFPS=0 is uncapped.
 The original game simulation remains fixed at 60 Hz by design.
 
 The supplied INI enables all validated presentation fixes. Most users should
-leave it unchanged. Diagnostics write a lightweight status report every five
+leave it unchanged.
+
+New in 1.1.0: frames are drawn on a separate render thread while the next
+60 Hz tick runs, which removes the stutter of frames waiting for a tick. If you
+see rendering problems, flickering or crashes, set Enabled = false under
+[RenderThread] in the INI to get the 1.0 behaviour back, and please report it
+with the log. Diagnostics write a lightweight status report every five
 seconds; the heavier MotionTrace capture is disabled by default.
 
 Logs are normally written beside the plugin as AmnesiaTDD.FPSFix.log. If that

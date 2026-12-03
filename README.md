@@ -18,6 +18,8 @@ and other gameplay systems on the engine's original 60 Hz update loop.
 - Interpolated first-person hands, held items, and lantern motion
 - Smooth dynamic props, doors, drawers, cloth, enemies, and ragdolls
 - Interpolated particles and frame-rate-correct image-trail effects
+- A render thread (since 1.1.0): frames are drawn while the next 60 Hz tick
+  runs, so frames no longer stutter when they wait for a tick
 - Automatic compatibility checks that fail safely before modifying the game
 - Per-feature configuration and lightweight diagnostic logging
 
@@ -80,7 +82,11 @@ The plugin is loader-agnostic and always looks for its INI beside the ASI.
 The supplied configuration enables all validated fixes and is suitable for
 normal play. Keep VSync enabled or set an external frame-rate cap: the render
 unlock can otherwise run as fast as the machine allows, and the internal
-`PresentationLimiter`/`TargetFPS` option is not implemented in 1.0.1.
+`PresentationLimiter`/`TargetFPS` option is not implemented in 1.1.0.
+
+The render thread is on by default. If you see rendering problems, flickering
+or crashes, set `Enabled = false` under `[RenderThread]` in the INI to get the
+1.0 behaviour back, and please report it with the log.
 
 Settings are documented in
 [`config/AmnesiaTDD.FPSFix.ini`](config/AmnesiaTDD.FPSFix.ini). Most users
@@ -139,6 +145,12 @@ The plugin removes the engine's 60 FPS presentation gate, captures completed
 simulation states, and temporarily interpolates supported render state between
 those snapshots. Authoritative game state is restored immediately after each
 scene render.
+
+Since 1.1.0 the scene is drawn and presented on a separate render thread that
+owns the OpenGL context, while the main thread runs the next ticks. Everything
+the frame reads that a tick can change is either prepared on the main thread
+before the frame starts (camera, hands, poses, the lantern's light) or held
+back until the frame is done (moved objects, particle updates, deletions).
 
 For the binary-analysis record, architecture, validation history, and design
 decisions, see the

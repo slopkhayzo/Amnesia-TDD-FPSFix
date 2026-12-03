@@ -52,9 +52,9 @@ struct Settings {
     unsigned int targetFps = 0;
     bool frameTraceEnabled = false;
     std::wstring frameTracePath;   // empty: beside the ASI, or the session folder
-    bool earlyPresent = false;     // Phase 0b: present right after the frame
+    bool earlyPresent = true;      // Phase 0b: present right after the frame
     bool census = false;           // [Probe] Census: GL and GL-layer calls by phase
-    bool renderThread = false;     // [RenderThread] Enabled
+    bool renderThread = true;      // [RenderThread] Enabled
     unsigned int renderThreadStableFrames = 120;
     // [RenderThread] FinishOnMove (diagnostic): glFinish on the game's context
     // before it leaves a thread. It did not prevent the driver hang (a DXGI
@@ -82,11 +82,16 @@ struct Settings {
     // [RenderThread] UploadSync: 0 fence every job (CPU wait), 1 fence only
     // after main-thread GL (CPU wait), 2 as 1 with a GPU-side wait.
     unsigned int renderThreadUploadSync = 2;
+    // [RenderThread] ReuseOcclusion: a culling query still pending after
+    // ReuseOcclusionAfterUs is answered from the node's previous result
+    // (occlusion.h). Off by default: may show newly visible objects a frame late.
+    bool renderThreadReuseOcclusion = false;
+    unsigned int renderThreadReuseOcclusionAfterUs = 100;
     // [RenderThread] StressMoves (diagnostic): move the context back every N
     // frames it spends on the render thread; 0 = off.
     unsigned int renderThreadStressMoves = 0;
     bool asyncPresent = true;      // [RenderThread] AsyncPresent
-    bool overlap = false;          // [RenderThread] Overlap
+    bool overlap = true;           // [RenderThread] Overlap
     // [RenderThread] OverlapWaitAtMessage (diagnostic bisect): the tick waits for the
     // frame in flight at the start of updater message 4, 5 or 6; 0 = off.
     unsigned int overlapWaitAtMessage = 0;

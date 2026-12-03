@@ -57,6 +57,16 @@ private:
     StagedTarget staged_{};
     clock::Sample clockSample_{};
     void* targetMesh_ = nullptr;
+public:
+    // BeginRender built the mesh's bone palette on the main thread for this
+    // frame (interpolated, or the last tick's pose when it could not be), until
+    // EndRender. Read on the render thread: a tick finishing meanwhile does not
+    // change it.
+    [[nodiscard]] bool PreparedMesh(const void* mesh) const noexcept {
+        return mesh != nullptr && mesh == preparedMesh_;
+    }
+private:
+    void* preparedMesh_ = nullptr;
     void* identityBuffer_ = nullptr;
     std::size_t identityBoneCount_ = 0;
     std::uint64_t currentSerial_ = 0;

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     AmnesiaTddFpsFix
-    VERSION 1.0.1
+    VERSION 1.1.0
     DESCRIPTION "High-frame-rate presentation fix for Amnesia: The Dark Descent"
     LANGUAGES C CXX
 )
@@ -45,6 +45,7 @@ add_library(AmnesiaTddFpsFix MODULE
     src/overlap.cpp
     src/crash_report.cpp
     src/gl_marshal.cpp
+    src/occlusion.cpp
     src/safe_read.cpp
     src/mouse_preview_math.cpp
     src/particle_interpolation.cpp

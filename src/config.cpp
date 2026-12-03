@@ -264,10 +264,10 @@ LoadResult Load(const std::wstring& path) {
         !ReadTargetFps(path, settings.targetFps, result.error) ||
         !ReadBool(path, L"Telemetry", L"FrameTrace", false,
                   settings.frameTraceEnabled, result.error) ||
-        !ReadBool(path, L"Experimental", L"EarlyPresent", false,
+        !ReadBool(path, L"Experimental", L"EarlyPresent", true,
                   settings.earlyPresent, result.error) ||
         !ReadBool(path, L"Probe", L"Census", false, settings.census, result.error) ||
-        !ReadBool(path, L"RenderThread", L"Enabled", false, settings.renderThread,
+        !ReadBool(path, L"RenderThread", L"Enabled", true, settings.renderThread,
                   result.error) ||
         !ReadBoundedUnsigned(path, L"RenderThread", L"StableFrames", 120, 1, 100000,
                              settings.renderThreadStableFrames, result.error) ||
@@ -285,11 +285,15 @@ LoadResult Load(const std::wstring& path) {
                   settings.renderThreadMarshalGlu, result.error) ||
         !ReadBoundedUnsigned(path, L"RenderThread", L"UploadSync", 2, 0, 2,
                              settings.renderThreadUploadSync, result.error) ||
+        !ReadBool(path, L"RenderThread", L"ReuseOcclusion", false,
+                  settings.renderThreadReuseOcclusion, result.error) ||
+        !ReadBoundedUnsigned(path, L"RenderThread", L"ReuseOcclusionAfterUs", 100, 0, 5000,
+                             settings.renderThreadReuseOcclusionAfterUs, result.error) ||
         !ReadBoundedUnsigned(path, L"RenderThread", L"StressMoves", 0, 0, 100000,
                              settings.renderThreadStressMoves, result.error) ||
         !ReadBool(path, L"RenderThread", L"AsyncPresent", true, settings.asyncPresent,
                   result.error) ||
-        !ReadBool(path, L"RenderThread", L"Overlap", false, settings.overlap, result.error) ||
+        !ReadBool(path, L"RenderThread", L"Overlap", true, settings.overlap, result.error) ||
         !ReadBoundedUnsigned(path, L"RenderThread", L"OverlapWaitAtMessage", 0, 0, 6,
                              settings.overlapWaitAtMessage, result.error) ||
         !ReadBoundedUnsigned(path, L"RenderThread", L"OverlapWaitAtRva", 0, 0, 0x10000000,

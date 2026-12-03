@@ -12,14 +12,14 @@ namespace atdd::telemetry {
 struct Extensions {
     bool frameTrace = false;
     std::wstring frameTracePath;
-    bool earlyPresent = false;
+    bool earlyPresent = true;
     // Holds every frame to at least 1/targetFps, waiting before the frame is
     // drawn (plan Phase 9, on the main thread for now). 0 = off.
     unsigned int limiterTargetFps = 0;
     bool census = false;
     std::wstring censusPath;
     std::wstring crashReportPath;          // render thread: fatal-exception stacks
-    bool renderThread = false;              // plan Phase 3 (serial render thread)
+    bool renderThread = true;               // plan Phase 3 (serial render thread)
     unsigned int renderThreadStableFrames = 120;
     bool renderThreadFinishOnMove = false;
     unsigned int renderThreadPumpWhileWaiting = 1;
@@ -28,9 +28,11 @@ struct Extensions {
     bool renderThreadMarshalMainGl = true;
     bool renderThreadMarshalGlu = true;
     unsigned int renderThreadUploadSync = 2;
+    bool renderThreadReuseOcclusion = false;
+    unsigned int renderThreadReuseOcclusionAfterUs = 100;
     unsigned int renderThreadStressMoves = 0;
     bool asyncPresent = true;               // the present overlaps the next pass
-    bool overlap = false;                   // the next ticks overlap the render
+    bool overlap = true;                    // the next ticks overlap the render
     unsigned int overlapWaitAtMessage = 0;  // bisect: tick waits at message N
     unsigned int overlapWaitAtRva = 0;      // bisect: tick waits at this code address
     config::SessionSettings session{};

@@ -60,6 +60,13 @@ public:
     // While a frame is in flight on the render thread, tick commits leave the
     // palette restore to the end of that frame.
     void SetDeferRestore(const bool defer) noexcept { deferRestore_ = defer; }
+    // The mesh's bone palette holds an interpolated pose for this frame.
+    [[nodiscard]] bool OverridesMesh(const void* mesh) const noexcept {
+        for (const Slot& slot : slots_) {
+            if (slot.occupied && slot.overridden && slot.mesh == mesh) return true;
+        }
+        return false;
+    }
     void Reset() noexcept;
 
 private:

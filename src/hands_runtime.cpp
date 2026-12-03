@@ -22,6 +22,8 @@ constexpr std::size_t kHandObjectLightsBeginOffset = 0x118;
 constexpr std::size_t kHandObjectLightsEndOffset = 0x11C;
 constexpr std::size_t kEntityActiveOffset = 0x24;
 constexpr std::size_t kSubMeshOwnerOffset = 0x370;
+constexpr std::size_t kMeshSubMeshesBeginOffset = 0x30C; // cMeshEntity::mvSubMeshes
+constexpr std::size_t kMeshSubMeshesEndOffset = 0x310;
 constexpr std::size_t kMaximumHandObjects = 64;
 constexpr std::size_t kMaximumAttachmentsPerVector = 32;
 
@@ -260,6 +262,34 @@ FrameResult Runtime::BeginRender(const clock::Sample& clockSample) noexcept {
     (void)EndRender();
     attachmentBatch_ = {};
     renderClockSample_ = clockSample;
+    const FrameResult result = BeginInterpolated(clockSample);
+    if (concurrent_ && result != FrameResult::renderReady && hasIdentity_ &&
+        identity_.entity != nullptr) {
+        FreezeLive();
+    }
+    return result;
+}
+
+// A concurrent frame without interpolation: the render thread must still not
+// read the live hands, which the tick running meanwhile moves and animates. The
+// frame shows them as the last tick left them (what a serial frame shows).
+void Runtime::FreezeLive() noexcept {
+    attachmentBatch_ = {};
+    modelSlotCount_ = 0;
+    rootDelta_ = Matrix{};
+    rootDelta_.values[0] = rootDelta_.values[5] = rootDelta_.values[10] =
+        rootDelta_.values[15] = 1.0f;
+    renderActive_ = true;
+    snapshotOnly_ = true;
+    PrepareAttachments();
+    PrecomputeModelMatrices(identity_.entity, false);
+    if (handObjectEntity_ != nullptr) PrecomputeModelMatrices(handObjectEntity_, true);
+    snapshotOnly_ = false;
+    frozen_ = true;
+    ++liveSnapshots_;
+}
+
+FrameResult Runtime::BeginInterpolated(const clock::Sample& clockSample) noexcept {
     if (!hasIdentity_ || identity_.entity == nullptr) {
         return FrameResult::unavailable;
     }
@@ -292,7 +322,115 @@ FrameResult Runtime::BeginRender(const clock::Sample& clockSample) noexcept {
     }
     renderActive_ = true;
     PrepareAttachments();
+    if (concurrent_) {
+        PrecomputeModelMatrices(identity_.entity, false);
+        if (handObjectEntity_ != nullptr) PrecomputeModelMatrices(handObjectEntity_, true);
+        frozen_ = true;
+    }
     return FrameResult::renderReady;
+}
+
+void Runtime::PrecomputeModelMatrices(void* const meshEntity,
+                                      const bool handObjectOwner) noexcept {
+    void* begin = nullptr;
+    void* end = nullptr;
+    if (functions_.getWorldMatrix == nullptr ||
+        !ReadAt(meshEntity, kMeshSubMeshesBeginOffset, begin) ||
+        !ReadAt(meshEntity, kMeshSubMeshesEndOffset, end) || begin == nullptr ||
+        end == nullptr) {
+        return;
+    }
+    const auto first = reinterpret_cast<std::uintptr_t>(begin);
+    const auto last = reinterpret_cast<std::uintptr_t>(end);
+    if (last <= first || (last - first) % sizeof(void*) != 0 ||
+        (last - first) / sizeof(void*) > kMaximumModelMatrices ||
+        !IsReadable(begin, last - first)) {
+        return;
+    }
+    using GetWorldMatrix = Matrix*(__thiscall*)(void*);
+    const auto getWorld = reinterpret_cast<GetWorldMatrix>(functions_.getWorldMatrix);
+    for (auto* const* sub = static_cast<void* const*>(begin);
+         reinterpret_cast<std::uintptr_t>(sub) < last; ++sub) {
+        void* const subMesh = *sub;
+        if (subMesh == nullptr || modelSlotCount_ == modelSlots_.size() ||
+            !IsReadable(static_cast<std::uint8_t*>(subMesh) + kSubMeshOwnerOffset,
+                        sizeof(void*)) ||
+            ReadMappedField<void*>(subMesh, kSubMeshOwnerOffset) != meshEntity) {
+            continue;
+        }
+        const Matrix* original = getWorld(subMesh);
+        if (!IsReadable(original, sizeof(Matrix))) continue;
+        ModelSlot& slot = modelSlots_[modelSlotCount_];
+        if (ComputeModelOverride(subMesh, *original, handObjectOwner, slot.matrix, slot.kind)) {
+            slot.subMesh = subMesh;
+            ++modelSlotCount_;
+        }
+    }
+}
+
+bool Runtime::ComputeModelOverride(void* const subMesh, const Matrix& original,
+                                   const bool handObjectOwner, Matrix& out,
+                                   OverrideResult& kind) noexcept {
+    if (snapshotOnly_) {
+        out = original;
+        kind = handObjectOwner ? OverrideResult::appliedHandObject : OverrideResult::applied;
+        return true;
+    }
+    if (handObjectOwner) {
+        HandObjectHistorySlot* const history = FindOrCreateHandObjectHistory(subMesh);
+        if (history == nullptr) {
+            kind = OverrideResult::slotsExhausted;
+            return false;
+        }
+        if (history->lastCapturedSerial != currentSerial_) {
+            const PublishKind published =
+                history->history.Publish(currentSerial_, currentGeneration_, original);
+            history->lastCapturedSerial = currentSerial_;
+            if (published == PublishKind::invalid) {
+                history->history.Reset();
+            }
+        }
+        const SampleResult sampled = history->history.Evaluate(renderClockSample_);
+        if (sampled.kind == SampleKind::applied) {
+            out = sampled.matrix;
+            if (hasPresentationCorrection_) {
+                Matrix corrected{};
+                if (!Multiply(presentationCorrection_, out, corrected)) {
+                    kind = OverrideResult::invalid;
+                    return false;
+                }
+                out = corrected;
+            }
+            kind = OverrideResult::appliedHandObjectHistory;
+            return true;
+        }
+    }
+    if (!Multiply(rootDelta_, original, out)) {
+        kind = OverrideResult::invalid;
+        return false;
+    }
+    kind = handObjectOwner ? OverrideResult::appliedHandObject : OverrideResult::applied;
+    return true;
+}
+
+const Matrix* Runtime::FrozenWorld(const void* const entity) const noexcept {
+    if (!frozen_) return nullptr;
+    for (std::size_t index = 0; index < attachmentSlotCount_; ++index) {
+        if (attachmentSlots_[index].entity == entity) return &attachmentSlots_[index].written;
+    }
+    return nullptr;
+}
+
+std::uint32_t Runtime::TakeLiveSnapshots() noexcept {
+    const std::uint32_t snapshots = liveSnapshots_;
+    liveSnapshots_ = 0;
+    return snapshots;
+}
+
+std::uint32_t Runtime::TakePrecomputeMisses() noexcept {
+    const std::uint32_t misses = precomputeMisses_;
+    precomputeMisses_ = 0;
+    return misses;
 }
 
 void Runtime::PrepareAttachmentVector(const std::size_t beginOffset,
@@ -370,7 +508,8 @@ void Runtime::PrepareAttachmentVector(const std::size_t beginOffset,
         slot.world = world;
         slot.restore = *world;
         slot.written = interpolated;
-        *world = interpolated;
+        slot.live = !concurrent_; // concurrent frames: the render thread reads it frozen
+        if (slot.live) *world = interpolated;
         ++attachmentBatch_.applied;
     }
 }
@@ -393,6 +532,22 @@ OverrideResult Runtime::OverrideModelMatrix(void* subMesh,
                                            const Matrix*& result) noexcept {
     result = original;
     if (!renderActive_ || subMesh == nullptr) {
+        return OverrideResult::notHands;
+    }
+    if (frozen_) {
+        // Concurrent frame (render thread): only the matrices computed up front;
+        // the live hands may already carry the next tick.
+        for (std::size_t index = 0; index < modelSlotCount_; ++index) {
+            if (modelSlots_[index].subMesh == subMesh) {
+                result = &modelSlots_[index].matrix;
+                return modelSlots_[index].kind;
+            }
+        }
+        void* owner = ReadMappedField<void*>(subMesh, kSubMeshOwnerOffset);
+        if (owner == identity_.entity ||
+            (handObjectEntity_ != nullptr && owner == handObjectEntity_)) {
+            ++precomputeMisses_;
+        }
         return OverrideResult::notHands;
     }
     // This hook is executing a method on a live cSubMeshEntity from the
@@ -424,40 +579,12 @@ OverrideResult Runtime::OverrideModelMatrix(void* subMesh,
         slot = &modelSlots_[modelSlotCount_++];
         slot->subMesh = subMesh;
     }
-    if (handObjectOwner) {
-        HandObjectHistorySlot* const history =
-            FindOrCreateHandObjectHistory(subMesh);
-        if (history == nullptr) {
-            return OverrideResult::slotsExhausted;
-        }
-        if (history->lastCapturedSerial != currentSerial_) {
-            const PublishKind published = history->history.Publish(
-                currentSerial_, currentGeneration_, *original);
-            history->lastCapturedSerial = currentSerial_;
-            if (published == PublishKind::invalid) {
-                history->history.Reset();
-            }
-        }
-        const SampleResult sampled = history->history.Evaluate(renderClockSample_);
-        if (sampled.kind == SampleKind::applied) {
-            slot->matrix = sampled.matrix;
-            if (hasPresentationCorrection_) {
-                Matrix corrected{};
-                if (!Multiply(presentationCorrection_, slot->matrix, corrected)) {
-                    return OverrideResult::invalid;
-                }
-                slot->matrix = corrected;
-            }
-            result = &slot->matrix;
-            return OverrideResult::appliedHandObjectHistory;
-        }
-    }
-    if (!Multiply(rootDelta_, *original, slot->matrix)) {
-        return OverrideResult::invalid;
+    OverrideResult kind = OverrideResult::notHands;
+    if (!ComputeModelOverride(subMesh, *original, handObjectOwner, slot->matrix, kind)) {
+        return kind;
     }
     result = &slot->matrix;
-    return handObjectOwner ? OverrideResult::appliedHandObject
-                           : OverrideResult::applied;
+    return kind;
 }
 
 const AttachmentBatch& Runtime::LastAttachmentBatch() const noexcept {
@@ -468,6 +595,10 @@ std::uint32_t Runtime::EndRender() noexcept {
     std::uint32_t restoreFailures = 0;
     for (std::size_t index = attachmentSlotCount_; index > 0; --index) {
         AttachmentSlot& slot = attachmentSlots_[index - 1];
+        if (!slot.live) {
+            slot = {};
+            continue;
+        }
         if (IsWritable(slot.world, sizeof(Matrix))) {
             if (std::memcmp(slot.world, &slot.written, sizeof(Matrix)) == 0) {
                 *slot.world = slot.restore;
@@ -478,6 +609,7 @@ std::uint32_t Runtime::EndRender() noexcept {
         slot = {};
     }
     renderActive_ = false;
+    frozen_ = false;
     modelSlotCount_ = 0;
     attachmentSlotCount_ = 0;
     return restoreFailures;
